@@ -29,6 +29,11 @@ on `cases` (and `tags` on `case_notes` too), not normalized lookup tables — se
 tags-as-plain-arrays in project memory for why. Their `PUT` routes all replace
 the whole list; none merges with what is already there.
 
+Tags are free text, but each is stored and searched for in one spelling (see
+`_normalize_tag`), so that "prioriterat" and "Prioriterat" are the same tag.
+`SEED_TAGS` are always in the tag list, so there is something to pick from
+before any case uses them.
+
 Notes are immutable once created, apart from their tags and the pictures their
 author attaches — there is no endpoint to edit or delete one. `GET
 /{case_id}/notes` logs the read (`case_note_read_log`, one row per call, not
@@ -46,11 +51,12 @@ import io
 import logging
 import os
 from datetime import datetime
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
 from fastapi.responses import FileResponse
 from PIL import Image, ImageOps
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
 from .authenctication import AuthUser, require_auth_user
 from .config import get_settings
@@ -70,6 +76,28 @@ Image.MAX_IMAGE_PIXELS = 50_000_000
 # An avdelning case needs the leader role for its own troop: wsj27:al:17 reaches
 # troop 17's cases, and a bare wsj27:al reaches none.
 CASE_TYPES = {"hälsa": "wsj27:cmt:support:halsa", "cmt": "wsj27:cmt", "avdelning": "wsj27:al"}
+
+# Always offered by GET /cases/tags. Suggestions only: any other tag is allowed too.
+SEED_TAGS = ["Prioriterat", "HoC", "Admin", "Program", "Kommunikation", "Support", "Avdelningssupport", "IST-support"]
+_SEED_SPELLINGS = {tag.casefold(): tag for tag in SEED_TAGS}
+
+
+def _normalize_tag(tag: str) -> str:
+    """Spaces trimmed and collapsed, and the first letter in upper case; a seed tag keeps its own spelling.
+
+    Only the first letter changes, so "HoC" and "IST-support" survive as typed,
+    unlike with str.capitalize().
+    """
+    tag = " ".join(tag.split())
+    return _SEED_SPELLINGS.get(tag.casefold(), tag[:1].upper() + tag[1:])
+
+
+def _normalize_tags(tags: list[str]) -> list[str]:
+    """Each tag normalized, with empty ones and repeats dropped, in the order sent."""
+    return list(dict.fromkeys(tag for tag in map(_normalize_tag, tags) if tag))
+
+
+Tags = Annotated[list[str], AfterValidator(_normalize_tags)]
 
 
 class CaseCreate(BaseModel):
@@ -100,7 +128,13 @@ class CaseCreate(BaseModel):
             "A member whose roles give no case type at all still cannot open the case."
         ),
     )
-    tags: list[str] = Field(default_factory=list, description="Free-form labels. `GET /cases/tags` lists those in use.")
+    tags: Tags = Field(
+        default_factory=list,
+        description=(
+            "Free-form labels, stored with spaces trimmed and the first letter in upper case. "
+            "`GET /cases/tags` lists those in use and the predefined ones."
+        ),
+    )
 
 
 class Case(BaseModel):
@@ -130,7 +164,7 @@ class ExtraAccessUpdate(BaseModel):
 
 
 class TagsUpdate(BaseModel):
-    tags: list[str]
+    tags: Tags
 
 
 class AssigneeUpdate(BaseModel):
@@ -147,7 +181,7 @@ class NoteCreate(BaseModel):
     )
     title: str
     note: str
-    tags: list[str] = Field(default_factory=list)
+    tags: Tags = Field(default_factory=list)
 
 
 class Attachment(BaseModel):
@@ -678,7 +712,7 @@ async def create_case(case: CaseCreate, user: AuthUser = Depends(_require_case_u
     description=(
         "Newest first, filtered by whichever of the query parameters are given. "
         "`about_person_id` matches cases that have that member among their `about_person_ids`, "
-        "and `tag` cases carrying that exact tag. Closed cases are left out "
+        "and `tag` cases carrying that tag, spelled as tags are stored. Closed cases are left out "
         "unless `include_closed=true`."
     ),
     responses={200: {"description": "The matching cases."}},
@@ -692,6 +726,8 @@ async def list_cases(
     include_closed: bool = False,
     user: AuthUser = Depends(_require_case_user),
 ):
+    if tag is not None:
+        tag = _normalize_tag(tag)
     rows = await db_list_cases(about_person_id, troop, type, tag, not_older_than, include_closed)
     # The filters can only narrow the list: which cases the caller reaches is decided here, as for a single case.
     return [Case(**row) for row in rows if _reaches(user, row)]
@@ -1046,14 +1082,15 @@ async def get_attachment(
     "/tags",
     response_model=list[str],
     status_code=status.HTTP_200_OK,
-    summary="List all tags in use",
-    description="Distinct tag names currently applied to any case or note, alphabetically.",
-    responses={200: {"description": "All existing tag names."}},
+    summary="List all tags",
+    description="The predefined tags and the distinct tags on any case or note the caller may read, alphabetically.",
+    responses={200: {"description": "All tag names."}},
 )
 async def list_tags(user: AuthUser = Depends(_require_case_user)):
     cases = {row["id"]: row for row in await db_list_cases() if _reaches(user, row)}
     notes = await db_list_notes(list(cases))
-    tags = {tag for case in cases.values() for tag in case["tags"]}
+    tags = set(SEED_TAGS)
+    tags.update(tag for case in cases.values() for tag in case["tags"])
     tags.update(tag for note in notes if _may_read_note(user, cases[note["case_id"]], note) for tag in note["tags"])
     return sorted(tags)
 
