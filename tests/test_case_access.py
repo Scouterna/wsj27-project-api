@@ -710,9 +710,10 @@ def test_a_note_is_created_with_its_tags_in_one_spelling(db):
     assert response.json()["tags"] == ["HoC"]
 
 
-def test_the_tag_filter_is_spelled_as_tags_are_stored(db):
+def test_the_tag_filter_ignores_case_and_spaces(db):
     _client(CMT_IT).get("/cases", params={"tag": " prioriterat "})
     assert db.calls[-1].args[-1] == "Prioriterat"
+    assert "lower(t) = lower($" in db.calls[-1].sql
 
 
 # --- Who has access, and who a case can be assigned to ------------------------

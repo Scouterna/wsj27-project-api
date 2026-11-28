@@ -29,8 +29,9 @@ on `cases` (and `tags` on `case_notes` too), not normalized lookup tables — se
 tags-as-plain-arrays in project memory for why. Their `PUT` routes all replace
 the whole list; none merges with what is already there.
 
-Tags are free text, but each is stored and searched for in one spelling (see
-`_normalize_tag`), so that "prioriterat" and "Prioriterat" are the same tag.
+Tags are free text, but each is stored in one spelling (see `_normalize_tag`),
+so that "prioriterat" and "Prioriterat" are the same tag. The tag filter ignores
+case, so a row stored before a seed tag was added or respelled is still found.
 `SEED_TAGS` are always in the tag list, so there is something to pick from
 before any case uses them.
 
@@ -342,7 +343,7 @@ async def db_list_cases(
         conditions.append("NOT closed")
     if tag is not None:
         args.append(tag)
-        conditions.append(f"tags @> ARRAY[${len(args)}]::TEXT[]")
+        conditions.append(f"EXISTS (SELECT 1 FROM unnest(tags) AS t WHERE lower(t) = lower(${len(args)}))")
 
     where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     return await db_fetch(f"SELECT * FROM cases {where_clause} ORDER BY created_at DESC", *args)
@@ -712,7 +713,7 @@ async def create_case(case: CaseCreate, user: AuthUser = Depends(_require_case_u
     description=(
         "Newest first, filtered by whichever of the query parameters are given. "
         "`about_person_id` matches cases that have that member among their `about_person_ids`, "
-        "and `tag` cases carrying that tag, spelled as tags are stored. Closed cases are left out "
+        "and `tag` cases carrying that tag, in any case. Closed cases are left out "
         "unless `include_closed=true`."
     ),
     responses={200: {"description": "The matching cases."}},
