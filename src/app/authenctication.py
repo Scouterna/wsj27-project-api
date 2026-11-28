@@ -25,15 +25,24 @@ class _AuthServer:
 
     issuer: str
     keyset: KeySet
-    fetched_at: float
+    # When we fetched from auth-api in the last minute, failed fetches included,
+    # oldest first.
+    fetch_times: tuple[float, ...] = ()
 
 
 _auth_server_cache: dict[str, _AuthServer] = {}
 
 # A token whose `kid` we don't know makes us fetch the key set again, so a key
-# rotation in auth-api is picked up without restarting us. Anyone can send such a
-# token, so at most once per this many seconds.
-_KEY_REFRESH_INTERVAL_SECONDS = 60
+# rotation in auth-api is picked up without restarting us. During auth-api's
+# rolling update a fetch can reach the old pod and still lack the new key, so we
+# try again after a few seconds. Anyone can send a token with a made-up `kid`, so
+# there is also a cap per minute.
+_KEY_RETRY_SECONDS = 5
+_KEY_FETCHES_PER_MINUTE = 6
+
+# One fetch at a time: right after a rotation many requests carry the new key at
+# once, and without this each would fetch before the first one is done.
+_key_fetch_lock = asyncio.Lock()
 
 
 # --- Checking roles -----------------------------------------------------------
@@ -144,25 +153,37 @@ async def get_auth_server(request: Request, *, refresh: bool = False) -> _AuthSe
     """
     auth-api's issuer and key set, from its discovery document.
 
-    Cached; `refresh` fetches again unless the cached copy is younger than
-    _KEY_REFRESH_INTERVAL_SECONDS. A failed fetch returns the cached copy if there
-    is one, so auth-api being briefly unreachable doesn't lock everyone out.
+    Cached; `refresh` fetches again unless the last fetch was under
+    _KEY_RETRY_SECONDS ago or there were already _KEY_FETCHES_PER_MINUTE fetches
+    in the last minute. A failed fetch returns the cached copy if there is one, so
+    auth-api being briefly unreachable doesn't lock everyone out.
     """
     cache_key = settings.OIDC_SERVER_PATH or (str(request.base_url) + "/auth")
 
     cached = _auth_server_cache.get(cache_key)
-    if cached and (not refresh or time.monotonic() - cached.fetched_at < _KEY_REFRESH_INTERVAL_SECONDS):
+    if cached and not refresh:
         return cached
 
-    fetched = await _fetch_auth_server(cache_key)
-    if fetched is None:
-        if cached:
-            # Keep throttling while auth-api is down, or every unknown-kid token
-            # would wait out a fetch timeout.
-            _auth_server_cache[cache_key] = replace(cached, fetched_at=time.monotonic())
-        return cached
-    _auth_server_cache[cache_key] = fetched
-    return fetched
+    async with _key_fetch_lock:
+        # Looked up again: another request may have fetched while we waited.
+        cached = _auth_server_cache.get(cache_key)
+        now = time.monotonic()
+        recent = tuple(t for t in cached.fetch_times if now - t < 60) if cached else ()
+        if cached and (
+            not refresh or (recent and now - recent[-1] < _KEY_RETRY_SECONDS) or len(recent) >= _KEY_FETCHES_PER_MINUTE
+        ):
+            return cached
+
+        fetched = await _fetch_auth_server(cache_key)
+        # Failed fetches count too, or while auth-api is down every unknown-kid
+        # token would wait out a fetch timeout.
+        fetch_times = recent + (time.monotonic(),)
+        if fetched is None:
+            if cached:
+                _auth_server_cache[cache_key] = replace(cached, fetch_times=fetch_times)
+            return cached
+        _auth_server_cache[cache_key] = replace(fetched, fetch_times=fetch_times)
+        return _auth_server_cache[cache_key]
 
 
 async def _fetch_auth_server(base: str) -> _AuthServer | None:
@@ -197,7 +218,7 @@ async def _fetch_auth_server(base: str) -> _AuthServer | None:
     except Exception as exc:
         logger.warning("Failed to parse JWKS: %s", exc)
         return None
-    return _AuthServer(issuer=issuer, keyset=keyset, fetched_at=time.monotonic())
+    return _AuthServer(issuer=issuer, keyset=keyset)
 
 
 def _token_kid(token: str) -> str | None:
