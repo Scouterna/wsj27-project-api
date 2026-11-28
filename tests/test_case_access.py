@@ -693,7 +693,47 @@ def test_the_tag_list_holds_only_tags_the_caller_may_read(db):
         _note(id=5, case_id=2, tags=["unreached note"]),
     ]
     response = _client(CMT_IT).get("/cases/tags")
-    assert response.json() == ["cmt case", "granted case", "level 3", "my own"]
+    assert response.json() == sorted([*case_module.SEED_TAGS, "cmt case", "granted case", "level 3", "my own"])
+
+
+# --- Tag spelling -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("sent", "stored"),
+    [
+        (["sjukvård"], ["Sjukvård"]),
+        (["  hyr  bil "], ["Hyr bil"]),
+        (["prioriterat", "PRIORITERAT", "Prioriterat"], ["Prioriterat"]),  # a seed tag's spelling
+        (["hoc", "ist-SUPPORT"], ["HoC", "IST-support"]),
+        (["SMS-lista"], ["SMS-lista"]),  # only the first letter changes
+        (["", "   ", "b", "a", "b"], ["B", "A"]),  # empty ones and repeats dropped, order kept
+    ],
+)
+def test_tags_are_stored_in_one_spelling(sent, stored, db):
+    response = _client(CMT_IT).post("/cases", json={"title": "t", "type": "cmt", "tags": sent})
+    assert response.json()["tags"] == stored
+
+
+@pytest.mark.parametrize("path", ["/cases/1/tags", "/cases/1/notes/1/tags"])
+def test_replaced_tags_are_stored_in_one_spelling(path, db):
+    roles, case = _as("role holder")
+    db.cases, db.notes = [case], [_note(id=1, case_id=1)]
+    _client(*roles).put(path, json={"tags": ["prioriterat", "akut"]})
+    assert db.writes[-1].args[-1] == ["Prioriterat", "Akut"]
+
+
+def test_a_note_is_created_with_its_tags_in_one_spelling(db):
+    roles, case = _as("role holder")
+    db.cases = [case]
+    response = _client(*roles).post("/cases/1/notes", json={"title": "t", "note": "n", "tags": ["  hoc"]})
+    assert response.json()["tags"] == ["HoC"]
+
+
+def test_the_tag_filter_ignores_case_and_spaces(db):
+    _client(CMT_IT).get("/cases", params={"tag": " prioriterat "})
+    assert db.calls[-1].args[-1] == "Prioriterat"
+    assert "lower(t) = lower($" in db.calls[-1].sql
 
 
 # --- Who has access, and who a case can be assigned to ------------------------
