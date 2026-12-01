@@ -77,6 +77,7 @@ def _response(**fields) -> dict:
     return {
         "id": 1,
         "poll_id": 1,
+        "question": 0,
         "troop": "1",
         "respondent_id": OTHER,
         "responded_at": _at(1),
@@ -449,6 +450,20 @@ def test_another_leader_of_the_troop_replaces_the_response(db):
     assert [(r["troop"], r["status"], r["comment"], r["respondent_id"]) for r in db.responses] == [
         ("1", "grön", "", ME)
     ]
+
+
+@pytest.mark.parametrize(
+    ("poll", "roles", "conflict"),
+    [
+        (_poll(), [LEADER_1], "ON CONFLICT (poll_id, question, troop)"),
+        (_individual(), [LEADER_1], "ON CONFLICT (poll_id, question, respondent_id) WHERE troop IS NULL"),
+    ],
+)
+def test_a_response_is_kept_per_question_so_a_poll_can_later_have_several(db, poll, roles, conflict):
+    db.polls = [poll]
+    _client(*roles).put("/polls/1/response", json={"status": poll["options"][0]})
+    (insert,) = [call for call in db.writes if call.table == "poll_responses"]
+    assert conflict in insert.sql
 
 
 @pytest.mark.parametrize(

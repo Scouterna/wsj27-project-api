@@ -42,6 +42,10 @@ a Discord direct message for leaders, Teams for CMT, through a service that does
 not exist yet. Until they are there, `_post_to_troop` and `_notify_person` below
 stand in for them and only log.
 
+A poll asks one question: its title, answered with one of its `options`. Each
+response row still carries a question number, always 0, so that a poll can later
+ask several without changing the responses already given. The API does not show it.
+
 Value rules are enforced here in code, not as DB CHECK constraints, for the same
 reason as in case.py: `db_init_tables()` only ever runs `CREATE TABLE IF NOT EXISTS`.
 """
@@ -209,24 +213,27 @@ async def db_init_tables() -> None:
             messages_sent  INTEGER      NOT NULL DEFAULT 0
         )
     """)
-    # A troop poll's response has a troop, and the troop has one response per poll.
-    # An individual poll's has troop NULL, and the person has one; the index below
-    # keeps that, as UNIQUE (poll_id, troop) never compares two NULLs.
+    # A troop poll's response has a troop, and the troop has one response per poll and
+    # question. An individual poll's has troop NULL, and the person has one; the index
+    # below keeps that, as UNIQUE (poll_id, question, troop) never compares two NULLs.
+    # `question` is the question in the poll the response answers. It is always 0, as a
+    # poll has one question, its title and `options`.
     await db_execute("""
         CREATE TABLE IF NOT EXISTS poll_responses (
             id             BIGSERIAL    PRIMARY KEY,
             poll_id        BIGINT       NOT NULL REFERENCES polls (id),
+            question       SMALLINT     NOT NULL DEFAULT 0,
             troop          TEXT,
             respondent_id  BIGINT       NOT NULL,
             responded_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
             status         TEXT         NOT NULL,
             comment        TEXT         NOT NULL DEFAULT '',
-            UNIQUE (poll_id, troop)
+            UNIQUE (poll_id, question, troop)
         )
     """)
     await db_execute("""
         CREATE UNIQUE INDEX IF NOT EXISTS poll_responses_person
-        ON poll_responses (poll_id, respondent_id) WHERE troop IS NULL
+        ON poll_responses (poll_id, question, respondent_id) WHERE troop IS NULL
     """)
     logger.info("Poll database tables ready")
 
@@ -313,8 +320,10 @@ async def db_claim_message(poll_id: int, number: int) -> bool:
 
 
 async def db_upsert_response(poll_id: int, troop: str | None, respondent_id: int, response: ResponseUpdate):
-    """The troop's response if a troop is given, else the person's own."""
-    conflict = "(poll_id, troop)" if troop is not None else "(poll_id, respondent_id) WHERE troop IS NULL"
+    """The troop's response if a troop is given, else the person's own. Always to question 0."""
+    conflict = (
+        "(poll_id, question, troop)" if troop is not None else "(poll_id, question, respondent_id) WHERE troop IS NULL"
+    )
     return await db_fetchrow(
         f"""
         INSERT INTO poll_responses (poll_id, troop, respondent_id, status, comment)
