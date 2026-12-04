@@ -121,8 +121,9 @@ def _as(who: str, **case_fields) -> tuple[list[str], dict]:
         ([UNIT_SUPPORT], "avdelningssupport", "18", True),
         (["wsj27:cmt:support:specialsupport"], "avdelningssupport", "18", True),
         (["wsj27:cmt:support:fa"], "avdelningssupport", "18", True),  # the head of Support
+        (["wsj27:cmt:support:fa-cet"], "avdelningssupport", "18", True),
         (["wsj27:cmt:admin:fa"], "avdelningssupport", "18", False),  # another function's head
-        (["wsj27:cmt:support"], "avdelningssupport", "18", False),  # the function, not one of its three parts
+        (["wsj27:cmt:support"], "avdelningssupport", "18", False),  # the function, not one of its four parts
         ([CMT_HEALTH], "avdelningssupport", "18", False),  # health and unit support are kept apart
         ([UNIT_SUPPORT], "hälsa", "18", False),
         ([UNIT_SUPPORT], "cmt", "18", True),  # unit support are CMT members too
@@ -474,7 +475,7 @@ def test_a_case_is_stored_with_the_secrecy_level_sent_or_3(sent, stored):
     assert response.json()["secrecy_level"] == stored
 
 
-@pytest.mark.parametrize("role", [UNIT_SUPPORT, "wsj27:cmt:support:specialsupport", "wsj27:cmt:support:fa"])
+@pytest.mark.parametrize("role", [UNIT_SUPPORT, "wsj27:cmt:support:specialsupport", "wsj27:cmt:support:fa", "wsj27:cmt:support:fa-cet"])
 def test_each_unit_support_role_creates_avdelningssupport_cases(role):
     response = _client(role).post("/cases", json=BODY | {"type": "avdelningssupport"})
     assert response.status_code == 201
