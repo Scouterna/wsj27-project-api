@@ -75,6 +75,7 @@ CASE_TYPES = {
         "wsj27:cmt:support:avdelningssupport",
         "wsj27:cmt:support:specialsupport",
         "wsj27:cmt:support:fa",
+        "wsj27:cmt:support:fa-cet",
     ],
     "cmt": ["wsj27:cmt"],
     "avdelning": ["wsj27:al"],
