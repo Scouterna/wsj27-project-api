@@ -443,10 +443,14 @@ def test_only_a_closed_case_can_be_reopened(who, closed, status_code, db):
 
 
 @pytest.mark.parametrize(
-    ("action", "closed", "title"), [("close", False, "Stängde ärendet"), ("reopen", True, "Återöppnade ärendet")]
+    ("action", "closed", "title", "text"),
+    [
+        ("close", False, "Closed the case", "Stängde ärendet"),
+        ("reopen", True, "Reopened the case", "Återöppnade ärendet"),
+    ],
 )
 @pytest.mark.parametrize(("who", "level"), [("role holder", 4), ("grantee", 3)])
-def test_closing_and_reopening_add_a_note_that_says_so(action, closed, title, who, level, db):
+def test_closing_and_reopening_add_a_note_that_says_so(action, closed, title, text, who, level, db):
     roles, case = _as(who, closed=closed, secrecy_level=level)
     db.cases = [case]
     response = _client(*roles).post(f"/cases/1/{action}")
@@ -456,7 +460,8 @@ def test_closing_and_reopening_add_a_note_that_says_so(action, closed, title, wh
     assert "latest_note_at = NOW()" in case_update.sql
     assert (note.verb, note.table) == ("INSERT", "case_notes")
     # By the caller, at the case's level, so everyone who reaches the case reads it.
-    assert note.args == (1, ME, level, title, title)  # Campfire shows the text, not the title
+    # A fixed English title Campfire tells the note by, as with a change of people, and a Swedish text it shows.
+    assert note.args == (1, ME, level, title, text)
 
 
 # --- Creating a case ----------------------------------------------------------

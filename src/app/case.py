@@ -378,8 +378,8 @@ async def db_close_case(case_id: int, closed_by_id: int, secrecy_level: int):
                 case_id,
                 closed_by_id,
                 secrecy_level,
-                "Stängde ärendet",
-                "Stängde ärendet",
+                "Closed the case",  # what Campfire recognizes the note by
+                "Stängde ärendet",  # what it shows until it does
             )
         return row
 
@@ -402,8 +402,8 @@ async def db_reopen_case(case_id: int, reopened_by_id: int, secrecy_level: int):
                 case_id,
                 reopened_by_id,
                 secrecy_level,
-                "Återöppnade ärendet",
-                "Återöppnade ärendet",
+                "Reopened the case",  # what Campfire recognizes the note by
+                "Återöppnade ärendet",  # what it shows until it does
             )
         return row
 
@@ -740,7 +740,7 @@ async def list_cases(
     summary="Close a case",
     description=(
         "Sets `closed`, `closed_at` and `closed_by_id` (to the caller), and adds a note by the caller, "
-        "at the case's level, saying it was closed. Closed cases reject new notes."
+        "at the case's level, titled `Closed the case`. Closed cases reject new notes."
     ),
     responses={
         200: {"description": "The closed case."},
@@ -762,7 +762,7 @@ async def close_case(case_id: int, case=Depends(_open_case), user: AuthUser = De
     summary="Reopen a case",
     description=(
         "Clears `closed`, `closed_at` and `closed_by_id`, and adds a note by the caller, "
-        "at the case's level, saying it was reopened."
+        "at the case's level, titled `Reopened the case`."
     ),
     responses={
         200: {"description": "The reopened case."},
