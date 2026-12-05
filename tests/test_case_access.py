@@ -445,7 +445,7 @@ def test_only_a_closed_case_can_be_reopened(who, closed, status_code, db):
 @pytest.mark.parametrize(
     ("action", "closed", "title", "text"),
     [
-        ("close", False, "Closed the case", "Stängde ärendet"),
+        ("close", False, "Closed the case", "Avslutade ärendet"),
         ("reopen", True, "Reopened the case", "Återöppnade ärendet"),
     ],
 )

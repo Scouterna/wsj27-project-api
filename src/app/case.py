@@ -379,7 +379,7 @@ async def db_close_case(case_id: int, closed_by_id: int, secrecy_level: int):
                 closed_by_id,
                 secrecy_level,
                 "Closed the case",  # what Campfire recognizes the note by
-                "Stängde ärendet",  # what it shows until it does
+                "Avslutade ärendet",  # what it shows until it does
             )
         return row
 
