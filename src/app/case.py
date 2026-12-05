@@ -378,8 +378,8 @@ async def db_close_case(case_id: int, closed_by_id: int, secrecy_level: int):
                 case_id,
                 closed_by_id,
                 secrecy_level,
-                "Closed the case",
-                "",
+                "Stängde ärendet",
+                "Stängde ärendet",
             )
         return row
 
@@ -402,8 +402,8 @@ async def db_reopen_case(case_id: int, reopened_by_id: int, secrecy_level: int):
                 case_id,
                 reopened_by_id,
                 secrecy_level,
-                "Reopened the case",
-                "",
+                "Återöppnade ärendet",
+                "Återöppnade ärendet",
             )
         return row
 
