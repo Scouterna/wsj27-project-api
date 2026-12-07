@@ -12,7 +12,7 @@ from joserfc.errors import JoseError
 from joserfc.jwk import KeySet
 from pydantic import BaseModel, Field
 
-from .active_users import track_user
+from .active_users import record_last_seen, track_user
 from .config import get_settings
 
 settings = get_settings()
@@ -371,5 +371,10 @@ async def require_auth_user(request: Request) -> AuthUser:
         scouterna_email=claims.get("scouterna_email"),
     )
     await track_user(user.preferred_username or user.member_no)
+    # auth-api gives an impersonated session the sub "impersonated:<member_no>".
+    # Its requests are a developer's, not the member's, so they don't count as the
+    # member having used the app (#48).
+    if not str(claims.get("sub") or "").startswith("impersonated:"):
+        record_last_seen(user.member_no)
     _store_token_values(user)
     return user

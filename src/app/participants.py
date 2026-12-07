@@ -27,6 +27,11 @@ leader reading their own troop sees the young people in full and their fellow
 leaders as names. And a participant who is Kontingentledning keeps their
 forms_data for holders of `wsj27:access:cmt-health-info` alone, a role given by
 hand (#45).
+
+A record at basic and full also carries `last_seen`: when the member last used
+the app (#48). It is left out for a member who never has, which is most young
+participants. It comes from memory, kept in Postgres rather than Scoutnet, see
+active_users.py.
 """
 
 import logging
@@ -35,6 +40,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
+from .active_users import last_seen
 from .authenctication import AuthUser, require_auth_user
 from .config import get_settings
 from .scoutnet import ScoutnetRequestError, get_single_project, set_answer
@@ -169,7 +175,10 @@ def _project(participant: dict[str, Any], infolevel: InfoLevel, withheld: dict[s
 
     drop = set() if infolevel == "full" else {"forms_data"}
     drop |= withheld.get(participant["member_type"], set())
-    return {key: value for key, value in participant.items() if key not in drop}
+    projected = {key: value for key, value in participant.items() if key not in drop}
+    if (seen := last_seen(participant["member_no"])) is not None:
+        projected["last_seen"] = seen
+    return projected
 
 
 # --- API routes ---
@@ -193,7 +202,8 @@ async def allinfo(
     _authorize(user, None, infolevel, "all participants", "Troop not found in project.")
 
     withheld = _withheld(user)
-    return [_project(p, infolevel, withheld) for p in get_single_project().participants.values()]
+    everyone = list(get_single_project().participants.values())
+    return [_project(p, infolevel, withheld) for p in everyone]
 
 
 @router.get(

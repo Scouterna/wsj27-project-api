@@ -12,6 +12,8 @@ a caller learning that a record exists by being refused differently, and a
 "basic" response quietly emptying the cache for the caller entitled to "full".
 """
 
+from datetime import UTC, datetime
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -215,6 +217,11 @@ def client(monkeypatch):
     project = _FakeProject(copy.deepcopy(PARTICIPANTS))
     monkeypatch.setattr(participants_module, "get_single_project", lambda: project)
     monkeypatch.setattr(roles_module, "get_single_project", lambda: project)
+    # The last-seen times in memory, as member_no -> time.time(). Tests that care fill it in.
+    from app import active_users
+
+    last_seen = {}
+    monkeypatch.setattr(active_users, "_seen_at", last_seen)
 
     test_client = TestClient(app)
 
@@ -224,6 +231,7 @@ def client(monkeypatch):
 
     test_client.as_user = as_user
     test_client.project = project
+    test_client.last_seen = last_seen
     try:
         yield test_client
     finally:
@@ -760,3 +768,30 @@ def test_a_leader_cannot_set_the_patrol_of_an_ist_member(client, patrol_writes):
 def test_the_ist_listing_carries_their_patrol(client):
     rows = _by_name(client.as_user(CMT_PROGRAM).get("/participants/troopinfo/ist"))
     assert rows["Ivo Ist"]["patrol"] == "18"
+
+
+# --- Last seen (#48) -----------------------------------------------------------
+
+SEEN = datetime(2026, 12, 7, 9, 30, tzinfo=UTC)
+
+
+def test_last_seen_comes_with_basic_and_full_and_is_left_out_for_the_never_seen(client):
+    client.last_seen[1000018] = SEEN.timestamp()
+    for infolevel in ("basic", "full"):
+        rows = _by_name(client.as_user(LEADER_18).get(f"/participants/troopinfo/18?infolevel={infolevel}"))
+        assert datetime.fromisoformat(rows["Ada Troop18"]["last_seen"]) == SEEN
+        assert "last_seen" not in rows["Dag Ledare18"]
+
+
+def test_last_seen_is_not_part_of_the_name_level(client):
+    client.last_seen[1000018] = SEEN.timestamp()
+    rows = client.as_user(LEADER_18).get("/participants/troopinfo/18?infolevel=name").json()
+    assert all("last_seen" not in row for row in rows)
+
+
+def test_last_seen_comes_with_the_individual_and_the_whole_contingent(client):
+    client.last_seen[1000019] = SEEN.timestamp()
+    one = client.as_user(CMT_PROGRAM).get("/participants/individual/1000019").json()
+    assert datetime.fromisoformat(one["last_seen"]) == SEEN
+    everyone = _by_name(client.as_user(CMT_PROGRAM).get("/participants/troopinfo"))
+    assert datetime.fromisoformat(everyone["Bo Troop19"]["last_seen"]) == SEEN
