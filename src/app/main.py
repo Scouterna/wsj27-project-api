@@ -8,7 +8,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from prometheus_fastapi_instrumentator import Instrumentator, metrics
 
-from .active_users import db_init_last_seen_table
+from .active_users import db_init_last_seen_table, start_last_seen_flush
 from .active_users import shutdown as active_users_shutdown
 from .case import db_init_tables
 from .case import router as case_router
@@ -44,6 +44,7 @@ async def lifespan(app: FastAPI):
     if db_configured():
         await db_init_tables()
         await db_init_last_seen_table()
+        await start_last_seen_flush()
     await scoutnet_init()  # Fetch Scoutnet project data
 
     try:

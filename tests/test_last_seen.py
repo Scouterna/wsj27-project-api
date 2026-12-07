@@ -1,13 +1,17 @@
 """Recording when each member last used the app (#48).
 
-`record_last_seen` runs on every authenticated request, so what matters is what
-it declines to do: write more than every 15 minutes, count a service account,
-or count an impersonated session as the member's own use. The write itself is
-stubbed out to record the call, and the clock is ours.
+`record_last_seen` runs on every authenticated request and only moves the time
+in memory; `flush_last_seen` writes the times that moved and reads the table
+back. What matters is that each moved time is written once, that a failed
+write loses nothing, that what another replica wrote is picked up but never
+moves a time backwards, that shutdown writes what is left, and that service
+accounts and impersonated sessions never count. Postgres is stubbed out and the
+clock is ours.
 """
 
 import asyncio
 import logging
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -17,68 +21,105 @@ from app import authenctication as auth
 
 
 @pytest.fixture
-def writes(monkeypatch):
-    """Record the member numbers written, instead of writing. `.now` is the clock."""
-    state = SimpleNamespace(members=[], now=10_000.0, fail=False)
+def db(monkeypatch):
+    """A fake member_last_seen table, recording each write. `.now` is the clock."""
+    state = SimpleNamespace(table={}, writes=[], now=10_000.0, fail=False)
 
-    async def _fake_upsert(member_no):
+    async def _fake_upsert(seen):
         if state.fail:
             raise ConnectionError("Postgres is down")
-        state.members.append(member_no)
+        state.writes.append(dict(seen))
+        for member, at in seen.items():
+            state.table[member] = max(at, state.table.get(member, 0))
+
+    async def _fake_list():
+        if state.fail:
+            raise ConnectionError("Postgres is down")
+        return dict(state.table)
 
     monkeypatch.setattr(active_users, "db_upsert_last_seen", _fake_upsert)
-    monkeypatch.setattr(active_users, "_last_written", {})
-    monkeypatch.setattr(active_users, "time", SimpleNamespace(monotonic=lambda: state.now, time=lambda: state.now))
+    monkeypatch.setattr(active_users, "db_list_last_seen", _fake_list)
+    monkeypatch.setattr(active_users, "_seen_at", {})
+    monkeypatch.setattr(active_users, "_unwritten", set())
+    monkeypatch.setattr(active_users, "time", SimpleNamespace(time=lambda: state.now))
     return state
 
 
-def _seen(member_no: str) -> None:
-    """One request by `member_no`, waiting for the background write it starts."""
-
-    async def run():
-        active_users.record_last_seen(member_no)
-        if active_users._last_seen_tasks:
-            await asyncio.gather(*list(active_users._last_seen_tasks), return_exceptions=True)
-
-    asyncio.run(run())
+def _flush() -> None:
+    asyncio.run(active_users.flush_last_seen())
 
 
-def test_the_first_request_is_recorded(writes):
-    _seen("3073781")
-    assert writes.members == [3073781]
+def test_a_request_is_seen_at_once_and_written_on_the_next_flush(db):
+    active_users.record_last_seen("3073781")
+    db.now += 30
+    active_users.record_last_seen("3073781")
+    assert active_users.last_seen(3073781) == datetime.fromtimestamp(10_030.0, UTC)
+    assert db.writes == []  # A request never writes by itself.
+
+    _flush()
+    assert db.writes == [{3073781: 10_030.0}]
 
 
-def test_requests_within_15_minutes_are_not_written_again(writes):
-    _seen("3073781")
-    writes.now += 14 * 60
-    _seen("3073781")
-    writes.now += 2 * 60  # 16 minutes after the first write
-    _seen("3073781")
-    assert writes.members == [3073781, 3073781]
+def test_a_member_never_seen_has_no_time(db):
+    assert active_users.last_seen(3073781) is None
 
 
-def test_each_member_is_throttled_on_their_own(writes):
-    _seen("3073781")
-    _seen("1000018")
-    assert writes.members == [3073781, 1000018]
+def test_all_members_seen_go_in_one_write(db):
+    active_users.record_last_seen("3073781")
+    active_users.record_last_seen("1000018")
+    _flush()
+    assert db.writes == [{3073781: 10_000.0, 1000018: 10_000.0}]
+
+
+def test_a_flush_with_nothing_new_writes_nothing(db):
+    active_users.record_last_seen("3073781")
+    _flush()
+    _flush()
+    assert len(db.writes) == 1
 
 
 @pytest.mark.parametrize("member_no", ["", "service-account-bulkread"], ids=["no-member-no", "not-a-number"])
-def test_a_caller_without_a_member_number_is_never_recorded(writes, member_no):
+def test_a_caller_without_a_member_number_is_never_recorded(db, member_no):
     """Service accounts carry no member_no at all."""
-    _seen(member_no)
-    assert writes.members == []
+    active_users.record_last_seen(member_no)
+    _flush()
+    assert db.writes == []
+    assert active_users._seen_at == {}
 
 
-def test_a_failed_write_is_logged_and_tried_again_on_the_next_request(writes, caplog):
-    writes.fail = True
+def test_a_flush_picks_up_newer_times_from_the_table_but_never_moves_one_back(db):
+    """Startup loads the table this way, and another replica's writes arrive this way."""
+    db.table = {1000018: 9_000.0, 3073781: 20_000.0}
+    active_users.record_last_seen("1000018")  # 10_000, newer than the table's.
+    _flush()
+    assert active_users.last_seen(1000018) == datetime.fromtimestamp(10_000.0, UTC)
+    assert active_users.last_seen(3073781) == datetime.fromtimestamp(20_000.0, UTC)
+
+
+def test_a_failed_flush_is_logged_and_written_by_the_next_one(db, caplog):
+    active_users.record_last_seen("3073781")
+    db.fail = True
     with caplog.at_level(logging.WARNING):
-        _seen("3073781")  # Must not raise.
-    assert "Failed to record last seen" in caplog.text
+        _flush()  # Must not raise.
+    assert "Failed to write or read last seen times" in caplog.text
+    assert active_users.last_seen(3073781) is not None  # Still shown meanwhile.
 
-    writes.fail = False
-    _seen("3073781")
-    assert writes.members == [3073781]
+    db.fail = False
+    _flush()
+    assert db.writes == [{3073781: 10_000.0}]
+
+
+def test_startup_loads_the_table_and_shutdown_writes_what_is_left(db):
+    db.table = {1000018: 9_000.0}
+
+    async def run():
+        await active_users.start_last_seen_flush()
+        assert active_users.last_seen(1000018) == datetime.fromtimestamp(9_000.0, UTC)
+        active_users.record_last_seen("3073781")
+        await active_users.shutdown()
+
+    asyncio.run(run())
+    assert db.writes == [{3073781: 10_000.0}]
 
 
 # --- Which requests count, decided in require_auth_user ---------------------

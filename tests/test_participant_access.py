@@ -217,13 +217,11 @@ def client(monkeypatch):
     project = _FakeProject(copy.deepcopy(PARTICIPANTS))
     monkeypatch.setattr(participants_module, "get_single_project", lambda: project)
     monkeypatch.setattr(roles_module, "get_single_project", lambda: project)
-    # The last-seen table, as member_no -> time. Tests that care fill it in.
+    # The last-seen times in memory, as member_no -> time.time(). Tests that care fill it in.
+    from app import active_users
+
     last_seen = {}
-
-    async def _fake_list_last_seen(member_nos):
-        return {m: last_seen[m] for m in member_nos if m in last_seen}
-
-    monkeypatch.setattr(participants_module, "db_list_last_seen", _fake_list_last_seen)
+    monkeypatch.setattr(active_users, "_seen_at", last_seen)
 
     test_client = TestClient(app)
 
@@ -777,35 +775,23 @@ def test_the_ist_listing_carries_their_patrol(client):
 SEEN = datetime(2026, 12, 7, 9, 30, tzinfo=UTC)
 
 
-def test_last_seen_comes_with_basic_and_full_and_is_null_for_the_never_seen(client):
-    client.last_seen[1000018] = SEEN
+def test_last_seen_comes_with_basic_and_full_and_is_left_out_for_the_never_seen(client):
+    client.last_seen[1000018] = SEEN.timestamp()
     for infolevel in ("basic", "full"):
         rows = _by_name(client.as_user(LEADER_18).get(f"/participants/troopinfo/18?infolevel={infolevel}"))
         assert datetime.fromisoformat(rows["Ada Troop18"]["last_seen"]) == SEEN
-        assert rows["Dag Ledare18"]["last_seen"] is None
+        assert "last_seen" not in rows["Dag Ledare18"]
 
 
 def test_last_seen_is_not_part_of_the_name_level(client):
-    client.last_seen[1000018] = SEEN
+    client.last_seen[1000018] = SEEN.timestamp()
     rows = client.as_user(LEADER_18).get("/participants/troopinfo/18?infolevel=name").json()
     assert all("last_seen" not in row for row in rows)
 
 
 def test_last_seen_comes_with_the_individual_and_the_whole_contingent(client):
-    client.last_seen[1000019] = SEEN
+    client.last_seen[1000019] = SEEN.timestamp()
     one = client.as_user(CMT_PROGRAM).get("/participants/individual/1000019").json()
     assert datetime.fromisoformat(one["last_seen"]) == SEEN
     everyone = _by_name(client.as_user(CMT_PROGRAM).get("/participants/troopinfo"))
     assert datetime.fromisoformat(everyone["Bo Troop19"]["last_seen"]) == SEEN
-
-
-def test_a_failing_database_leaves_last_seen_null_rather_than_failing_the_request(client, monkeypatch):
-    from app import participants as participants_module
-
-    async def _boom(member_nos):
-        raise ConnectionError("Postgres is down")
-
-    monkeypatch.setattr(participants_module, "db_list_last_seen", _boom)
-    response = client.as_user(LEADER_18).get("/participants/troopinfo/18")
-    assert response.status_code == 200
-    assert all(row["last_seen"] is None for row in response.json())

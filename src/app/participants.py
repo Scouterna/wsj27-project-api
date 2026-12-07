@@ -28,22 +28,21 @@ leaders as names. And a participant who is Kontingentledning keeps their
 forms_data for holders of `wsj27:access:cmt-health-info` alone, a role given by
 hand (#45).
 
-Every record at basic and full also carries `last_seen`: when the member last
-used the app, or null if they never have (#48). It comes from Postgres rather
-than Scoutnet, see active_users.py.
+A record at basic and full also carries `last_seen`: when the member last used
+the app (#48). It is left out for a member who never has, which is most young
+participants. It comes from memory, kept in Postgres rather than Scoutnet, see
+active_users.py.
 """
 
 import logging
-from datetime import datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
-from .active_users import db_list_last_seen
+from .active_users import last_seen
 from .authenctication import AuthUser, require_auth_user
 from .config import get_settings
-from .db import db_configured
 from .scoutnet import ScoutnetRequestError, get_single_project, set_answer
 
 # --- Settings and data classes ---
@@ -161,27 +160,7 @@ def _withheld(user: AuthUser) -> dict[str, set[str]]:
     return withheld
 
 
-async def _last_seen(member_nos: list[int]) -> dict[int, datetime]:
-    """When each of these members last used the app; those who never have are left out.
-
-    Participants work without a database, so a missing or failing one gives
-    every record a null last_seen rather than failing the request.
-    """
-    if not db_configured():
-        return {}
-    try:
-        return await db_list_last_seen(member_nos)
-    except Exception as exc:
-        logger.warning("Could not read last seen times: %s: %s", type(exc).__name__, exc)
-        return {}
-
-
-def _project(
-    participant: dict[str, Any],
-    infolevel: InfoLevel,
-    withheld: dict[str, set[str]],
-    last_seen: dict[int, datetime],
-) -> dict[str, Any]:
+def _project(participant: dict[str, Any], infolevel: InfoLevel, withheld: dict[str, set[str]]) -> dict[str, Any]:
     """One participant cut down to `infolevel`, always as a new dict.
 
     Adults' own details are cut further than the level asked for: a leader
@@ -197,7 +176,8 @@ def _project(
     drop = set() if infolevel == "full" else {"forms_data"}
     drop |= withheld.get(participant["member_type"], set())
     projected = {key: value for key, value in participant.items() if key not in drop}
-    projected["last_seen"] = last_seen.get(participant["member_no"])
+    if (seen := last_seen(participant["member_no"])) is not None:
+        projected["last_seen"] = seen
     return projected
 
 
@@ -223,8 +203,7 @@ async def allinfo(
 
     withheld = _withheld(user)
     everyone = list(get_single_project().participants.values())
-    last_seen = await _last_seen([p["member_no"] for p in everyone]) if infolevel != "name" else {}
-    return [_project(p, infolevel, withheld, last_seen) for p in everyone]
+    return [_project(p, infolevel, withheld) for p in everyone]
 
 
 @router.get(
@@ -269,8 +248,7 @@ async def troopinfo(
         )
 
     withheld = _withheld(user)
-    last_seen = await _last_seen([p["member_no"] for p in tinfo]) if infolevel != "name" else {}
-    return [_project(p, infolevel, withheld, last_seen) for p in tinfo]
+    return [_project(p, infolevel, withheld) for p in tinfo]
 
 
 @router.get(
@@ -302,7 +280,7 @@ async def individualinfo(
         # the number is not news. Kept as it was, to not move a response shape.
         return {"name": meminfo["name"]}
 
-    return _project(meminfo, infolevel, _withheld(user), await _last_seen([member_id]))
+    return _project(meminfo, infolevel, _withheld(user))
 
 
 @router.post(
