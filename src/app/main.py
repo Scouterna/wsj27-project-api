@@ -3,6 +3,7 @@
 import logging
 from contextlib import asynccontextmanager
 
+import asyncpg
 from fastapi import FastAPI, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
@@ -79,6 +80,23 @@ async def no_cache_headers(request: Request, call_next):
     response.headers["Pragma"] = "no-cache"
     response.headers["Expires"] = "0"
     return response
+
+
+# While Postgres restarts (one node, so there is a gap before the new one is up),
+# requests that need it fail to connect. That is temporary, not a bug: answer 503
+# with a Retry-After and log one line, instead of a 500 with a traceback.
+@app.exception_handler(ConnectionError)
+@app.exception_handler(asyncpg.CannotConnectNowError)
+@app.exception_handler(asyncpg.AdminShutdownError)
+@app.exception_handler(asyncpg.CrashShutdownError)
+@app.exception_handler(asyncpg.ConnectionDoesNotExistError)
+async def database_unavailable(request: Request, exc: Exception) -> JSONResponse:
+    logger.warning("Database unavailable for %s %s: %s: %s", request.method, request.url.path, type(exc).__name__, exc)
+    return JSONResponse(
+        {"detail": "The database is unavailable, try again shortly"},
+        status_code=503,
+        headers={"Retry-After": "10"},
+    )
 
 
 # Participant listings run to megabytes of JSON with the same keys on every row.
