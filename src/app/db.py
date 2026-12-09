@@ -55,28 +55,41 @@ async def close_db_connection() -> None:
         pg_pool = None
 
 
+# What Postgres being out of reach looks like: OSError for a refused or reset
+# connection and a connect that timed out; the asyncpg errors for Postgres
+# shutting down, dropping the connection mid-query, or having no connection slot
+# free while everyone reconnects after a restart.
+_UNAVAILABLE = (
+    OSError,
+    asyncpg.CannotConnectNowError,
+    asyncpg.AdminShutdownError,
+    asyncpg.CrashShutdownError,
+    asyncpg.ConnectionDoesNotExistError,
+    asyncpg.TooManyConnectionsError,
+)
+
+
 @asynccontextmanager
 async def _connection() -> Connection:
     """Take a connection from the pool. If Postgres can't be reached, raise
     WSJ27ProjectError, which main.py answers with 503.
 
     That happens while Postgres restarts: the cluster has one node, so there is a
-    gap before the new one accepts connections. OSError covers a refused or reset
-    connection and a connect that timed out; the asyncpg errors are Postgres
-    shutting down or dropping the connection mid-query. Only SQL runs while the
+    gap before the new one accepts connections. Only SQL runs while the
     connection is held (file work stays outside the db_* functions), so an
     OSError here is the database's.
+
+    When the connection dies inside db_transaction(), asyncpg's transaction exit
+    finds it closed and raises InterfaceError ("the underlying connection is
+    closed") in place of the error that closed it. Python keeps that error as
+    __context__, so an InterfaceError counts only when its __context__ does.
     """
     try:
         async with pg_pool.acquire() as conn:
             yield conn
-    except (
-        OSError,
-        asyncpg.CannotConnectNowError,
-        asyncpg.AdminShutdownError,
-        asyncpg.CrashShutdownError,
-        asyncpg.ConnectionDoesNotExistError,
-    ) as exc:
+    except (*_UNAVAILABLE, asyncpg.InterfaceError) as exc:
+        if not isinstance(exc, _UNAVAILABLE) and not isinstance(exc.__context__, _UNAVAILABLE):
+            raise
         raise WSJ27ProjectError(f"Database unavailable: {type(exc).__name__}: {exc}") from exc
 
 

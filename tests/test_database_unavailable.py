@@ -1,7 +1,9 @@
 """A request that cannot reach Postgres, as while it restarts, gets 503 and no traceback.
 
 The pool is faked: it fails either when a connection is taken or in the middle of
-a query, the two ways a restart shows up. Requests go through the real app and the
+a query, the two ways a restart shows up. A failure mid-query also closes the
+connection, so the fake transaction then does what asyncpg's does: its exit finds
+the connection closed and raises InterfaceError in place of the original error. Requests go through the real app and the
 real db_* functions, so this also checks what db.py translates and that main.py
 answers it.
 """
@@ -21,14 +23,18 @@ UNAVAILABLE = [
     asyncpg.CannotConnectNowError("the database system is shutting down"),
     asyncpg.AdminShutdownError("terminating connection due to administrator command"),
     asyncpg.ConnectionDoesNotExistError("connection was closed in the middle of operation"),
+    asyncpg.TooManyConnectionsError("sorry, too many clients already"),
 ]
 
 
 class FailingPool:
-    """Raises error when a connection is taken, or from the query if mid_query."""
+    """Raises ``error`` when a connection is taken, or from the query if ``mid_query``.
 
-    def __init__(self, error, mid_query=False):
-        self.error, self.mid_query = error, mid_query
+    ``closes``: the query's failure closed the connection, as losing Postgres does.
+    """
+
+    def __init__(self, error, mid_query=False, closes=True):
+        self.error, self.mid_query, self.closes = error, mid_query, closes
 
     @asynccontextmanager
     async def acquire(self):
@@ -41,7 +47,12 @@ class FailingPool:
 
     @asynccontextmanager
     async def transaction(self):
-        yield
+        try:
+            yield
+        except Exception:
+            if self.closes:
+                raise asyncpg.InterfaceError("cannot call Transaction.__aexit__(): the underlying connection is closed")
+            raise
 
 
 @app.get("/test-database-unavailable/fetch")
@@ -79,9 +90,18 @@ def test_connection_error_outside_the_database_stays_500():
     assert response.status_code == 500
 
 
-def test_other_database_errors_stay_500(monkeypatch):
-    monkeypatch.setattr(db, "pg_pool", FailingPool(asyncpg.UndefinedTableError("no such table"), mid_query=True))
+@pytest.mark.parametrize("path", ["fetch", "transaction"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        asyncpg.UndefinedTableError("no such table"),
+        asyncpg.InterfaceError("cannot call Connection.fetch(): the underlying connection has been released"),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+def test_other_database_errors_stay_500(monkeypatch, error, path):
+    monkeypatch.setattr(db, "pg_pool", FailingPool(error, mid_query=True, closes=False))
 
-    response = TestClient(app, raise_server_exceptions=False).get("/test-database-unavailable/fetch")
+    response = TestClient(app, raise_server_exceptions=False).get(f"/test-database-unavailable/{path}")
 
     assert response.status_code == 500
