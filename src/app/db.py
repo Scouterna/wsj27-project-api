@@ -55,20 +55,45 @@ async def close_db_connection() -> None:
         pg_pool = None
 
 
+@asynccontextmanager
+async def _connection() -> Connection:
+    """Take a connection from the pool. If Postgres can't be reached, raise
+    WSJ27ProjectError, which main.py answers with 503.
+
+    That happens while Postgres restarts: the cluster has one node, so there is a
+    gap before the new one accepts connections. OSError covers a refused or reset
+    connection and a connect that timed out; the asyncpg errors are Postgres
+    shutting down or dropping the connection mid-query. Only SQL runs while the
+    connection is held (file work stays outside the db_* functions), so an
+    OSError here is the database's.
+    """
+    try:
+        async with pg_pool.acquire() as conn:
+            yield conn
+    except (
+        OSError,
+        asyncpg.CannotConnectNowError,
+        asyncpg.AdminShutdownError,
+        asyncpg.CrashShutdownError,
+        asyncpg.ConnectionDoesNotExistError,
+    ) as exc:
+        raise WSJ27ProjectError(f"Database unavailable: {type(exc).__name__}: {exc}") from exc
+
+
 async def db_execute(query: str, *args) -> None:
-    async with pg_pool.acquire() as conn:
+    async with _connection() as conn:
         logger.debug(f"PSQL: {query}")
         await conn.execute(query, *args)
 
 
 async def db_fetch(query: str, *args) -> list[Record] | None:
-    async with pg_pool.acquire() as conn:
+    async with _connection() as conn:
         logger.debug(f"PSQL: {query}")
         return await conn.fetch(query, *args)
 
 
 async def db_fetchrow(query: str, *args) -> Record | None:
-    async with pg_pool.acquire() as conn:
+    async with _connection() as conn:
         logger.debug(f"PSQL: {query}")
         return await conn.fetchrow(query, *args)
 
@@ -77,6 +102,5 @@ async def db_fetchrow(query: str, *args) -> Record | None:
 async def db_transaction() -> Connection:
     """Yield a connection with an open transaction, for callers that need several
     statements to commit atomically."""
-    async with pg_pool.acquire() as conn:
-        async with conn.transaction():
-            yield conn
+    async with _connection() as conn, conn.transaction():
+        yield conn

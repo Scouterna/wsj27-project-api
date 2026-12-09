@@ -3,7 +3,6 @@
 import logging
 from contextlib import asynccontextmanager
 
-import asyncpg
 from fastapi import FastAPI, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
@@ -16,7 +15,7 @@ from .case import router as case_router
 
 # from . import oidc, roles
 from .config import get_settings
-from .db import close_db_connection, connect_to_db, db_configured
+from .db import WSJ27ProjectError, close_db_connection, connect_to_db, db_configured
 from .participants import router as participants_router
 from .roles import router as roles_router
 from .scoutnet import router as scoutnet_router
@@ -82,16 +81,12 @@ async def no_cache_headers(request: Request, call_next):
     return response
 
 
-# While Postgres restarts (one node, so there is a gap before the new one is up),
-# requests that need it fail to connect. That is temporary, not a bug: answer 503
-# with a Retry-After and log one line, instead of a 500 with a traceback.
-@app.exception_handler(ConnectionError)
-@app.exception_handler(asyncpg.CannotConnectNowError)
-@app.exception_handler(asyncpg.AdminShutdownError)
-@app.exception_handler(asyncpg.CrashShutdownError)
-@app.exception_handler(asyncpg.ConnectionDoesNotExistError)
-async def database_unavailable(request: Request, exc: Exception) -> JSONResponse:
-    logger.warning("Database unavailable for %s %s: %s: %s", request.method, request.url.path, type(exc).__name__, exc)
+# While Postgres restarts, requests that need it can't reach it. That is
+# temporary, not a bug: db.py raises WSJ27ProjectError for it, answered here with
+# 503 and a Retry-After, and one log line instead of a 500 with a traceback.
+@app.exception_handler(WSJ27ProjectError)
+async def database_unavailable(request: Request, exc: WSJ27ProjectError) -> JSONResponse:
+    logger.warning("%s %s: %s", request.method, request.url.path, exc)
     return JSONResponse(
         {"detail": "The database is unavailable, try again shortly"},
         status_code=503,
