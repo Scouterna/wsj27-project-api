@@ -426,17 +426,20 @@ async def _send_due_messages() -> None:
             point, text = MESSAGES[number]
             if progress < point:
                 break
-            if not await db_claim_message(poll["id"], number):
-                break  # Another pod got there first and sends it.
             # A message that is turned off is counted when it falls due, but not sent, then or later.
-            if not (poll["opening_message"] if number == 0 else poll["reminders"]):
-                continue
+            turned_on = poll["opening_message"] if number == 0 else poll["reminders"]
 
-            recipients = _recipients(poll)
-            if number > 0:  # A reminder goes only to those who have not responded.
+            # Looked up before the message is claimed, so that a lookup that fails leaves it to the next pass.
+            recipients = _recipients(poll) if turned_on else []
+            if turned_on and number > 0:  # A reminder goes only to those who have not responded.
                 rows = await db_list_responses(poll["id"])
                 responded = {row["troop"] if troop_poll else row["respondent_id"] for row in rows}
                 recipients = [recipient for recipient in recipients if recipient not in responded]
+
+            if not await db_claim_message(poll["id"], number):
+                break  # Another pod got there first and sends it.
+            if not turned_on:
+                continue
 
             message = _message(poll, text)
 

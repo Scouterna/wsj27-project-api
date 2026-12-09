@@ -167,8 +167,8 @@ class FakeDatabase:
     async def fetch(self, sql: str, *args):
         statement = self._record(sql, args)
         match statement.verb, statement.table:
-            case "SELECT", "polls":
-                return self.polls
+            case "SELECT", "polls":  # ORDER BY opens_at DESC, id DESC
+                return sorted(self.polls, key=lambda p: (p["opens_at"], p["id"]), reverse=True)
             case "SELECT", "poll_responses" if "r.troop = $1" in statement.sql:  # one troop's, in all polls
                 return [r for r in self.responses if r["troop"] == args[0]]
             case "SELECT", "poll_responses":
@@ -377,9 +377,9 @@ def test_listing_polls_can_keep_one_state(db):
     ]
     client = _client(LEADER_1)
     assert [(p["id"], p["state"]) for p in client.get("/polls").json()] == [
-        (1, "closed"),
-        (2, "open"),
         (3, "upcoming"),
+        (2, "open"),
+        (1, "closed"),
     ]
     assert [p["id"] for p in client.get("/polls", params={"state": "open"}).json()] == [2]
     assert client.get("/polls", params={"state": "soon"}).status_code == 422
@@ -605,6 +605,19 @@ def test_a_message_claimed_by_someone_else_is_not_sent(db, clock, posted, monkey
     assert _pass(clock, 0, posted) == []
 
 
+def test_a_reminder_whose_lookup_fails_is_left_to_the_next_pass(db, clock, posted, monkeypatch):
+    async def database_away(poll_id: int):
+        raise ConnectionError
+
+    db.polls = [_poll(messages_sent=1)]
+    with monkeypatch.context() as patch:
+        patch.setattr(poll_module, "db_list_responses", database_away)
+        with pytest.raises(ConnectionError):
+            _pass(clock, 10, posted)
+    assert db.polls[0]["messages_sent"] == 1
+    assert _pass(clock, 10.02, posted) == [("1", "Påminnelse:"), ("2", "Påminnelse:"), ("10", "Påminnelse:")]
+
+
 def test_a_poll_that_opened_during_downtime_past_half_time_gets_both_messages(db, clock, posted):
     db.polls = [_poll()]
     db.responses = [_response(troop="2")]
@@ -629,13 +642,14 @@ def test_each_open_poll_gets_its_own_messages(db, clock, posted):
     db.polls = [_poll(id=1), _poll(id=2, opens_at=_at(9), closes_at=_at(11), messages_sent=1)]
     db.responses = [_response(poll_id=1, troop="1"), _response(poll_id=1, troop="2"), _response(poll_id=2, troop="10")]
     # Poll 1 has had no message and is at half time, poll 2 is at its own half time.
+    # Poll 2 opened last, so it comes first.
     assert _pass(clock, 10, posted) == [
+        ("1", "Påminnelse:"),
+        ("2", "Påminnelse:"),
         ("1", "Ny"),
         ("2", "Ny"),
         ("10", "Ny"),
         ("10", "Påminnelse:"),
-        ("1", "Påminnelse:"),
-        ("2", "Påminnelse:"),
     ]
 
 
@@ -757,8 +771,8 @@ def test_an_open_poll_read_with_get_can_be_sent_back_with_a_later_close(db, cloc
 
 def test_a_leader_sees_troop_polls_and_the_individual_polls_put_to_leaders(db):
     db.polls = [_poll(id=1), _individual(id=2, audience=["al"]), _individual(id=3, audience=["cmt"])]
-    assert [p["id"] for p in _client(LEADER_1).get("/polls").json()] == [1, 2]
-    assert [p["id"] for p in _client(CMT).get("/polls").json()] == [1, 2, 3]
+    assert [p["id"] for p in _client(LEADER_1).get("/polls").json()] == [2, 1]
+    assert [p["id"] for p in _client(CMT).get("/polls").json()] == [3, 2, 1]
     # The routes a leader may use; the others refuse a leader before looking for the poll.
     for method, path, body in [_calls()[2], _calls()[5], _calls()[6]]:
         path = path.replace("/polls/1", "/polls/3")
