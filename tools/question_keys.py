@@ -224,8 +224,8 @@ QUESTION_KEYS: dict[str, str] = {
     "87663": "buddyRequest2MemberNo",
     # --- Misc ------------------------------------------------------------
     "88364": "idCardName",
-    "93211": "additionalInfo",  # "anything else we should know" - 3 wordings, one meaning
-    "87312": "additionalInfoUnitLeader",
+    "93211": "additionalInfo",  # "anything else we should know" - same wording as 93212
+    "87312": "additionalInfoUnitLeader",  # also names avdelningsledare, so its own key
     "93212": "additionalInfo",
     # --- Internal / staff-only fields -----------------------------------
     "88168": "unitNumber",  # Avdelning

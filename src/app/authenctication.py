@@ -1,21 +1,48 @@
 import asyncio
 import logging
+import time
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urljoin
 
 import httpx
 from fastapi import HTTPException, Request, status
-from joserfc import jwt
+from joserfc import jws, jwt
+from joserfc.errors import JoseError
 from joserfc.jwk import KeySet
 from pydantic import BaseModel, Field
 
-from .active_users import track_user
+from .active_users import record_last_seen, track_user
 from .config import get_settings
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
 
-_jwks_keyset_cache: dict[str, KeySet] = {}
+
+@dataclass(frozen=True)
+class _AuthServer:
+    """What we trust about auth-api, read from its discovery document."""
+
+    issuer: str
+    keyset: KeySet
+    # When we fetched from auth-api in the last minute, failed fetches included,
+    # oldest first.
+    fetch_times: tuple[float, ...] = ()
+
+
+_auth_server_cache: dict[str, _AuthServer] = {}
+
+# A token whose `kid` we don't know makes us fetch the key set again, so a key
+# rotation in auth-api is picked up without restarting us. During auth-api's
+# rolling update a fetch can reach the old pod and still lack the new key, so we
+# try again after a few seconds. Anyone can send a token with a made-up `kid`, so
+# there is also a cap per minute.
+_KEY_RETRY_SECONDS = 5
+_KEY_FETCHES_PER_MINUTE = 6
+
+# One fetch at a time: right after a rotation many requests carry the new key at
+# once, and without this each would fetch before the first one is done.
+_key_fetch_lock = asyncio.Lock()
 
 
 # --- Checking roles -----------------------------------------------------------
@@ -122,16 +149,45 @@ class AuthUser(BaseModel):
         return role_suffixes(self.roles, prefix)
 
 
-async def get_jwks_keyset(request: Request) -> KeySet | None:
+async def get_auth_server(request: Request, *, refresh: bool = False) -> _AuthServer | None:
     """
-    Convert the JWKS dictionary into a key set usable for verification.
+    auth-api's issuer and key set, from its discovery document.
+
+    Cached; `refresh` fetches again unless the last fetch was under
+    _KEY_RETRY_SECONDS ago or there were already _KEY_FETCHES_PER_MINUTE fetches
+    in the last minute. A failed fetch returns the cached copy if there is one, so
+    auth-api being briefly unreachable doesn't lock everyone out.
     """
     cache_key = settings.OIDC_SERVER_PATH or (str(request.base_url) + "/auth")
 
-    if cache_key in _jwks_keyset_cache:
-        return _jwks_keyset_cache[cache_key]
+    cached = _auth_server_cache.get(cache_key)
+    if cached and not refresh:
+        return cached
 
-    url = urljoin(str(cache_key), ".well-known/openid-configuration")
+    async with _key_fetch_lock:
+        # Looked up again: another request may have fetched while we waited.
+        cached = _auth_server_cache.get(cache_key)
+        now = time.monotonic()
+        recent = tuple(t for t in cached.fetch_times if now - t < 60) if cached else ()
+        if cached and (
+            not refresh or (recent and now - recent[-1] < _KEY_RETRY_SECONDS) or len(recent) >= _KEY_FETCHES_PER_MINUTE
+        ):
+            return cached
+
+        fetched = await _fetch_auth_server(cache_key)
+        # Failed fetches count too, or while auth-api is down every unknown-kid
+        # token would wait out a fetch timeout.
+        fetch_times = recent + (time.monotonic(),)
+        if fetched is None:
+            if cached:
+                _auth_server_cache[cache_key] = replace(cached, fetch_times=fetch_times)
+            return cached
+        _auth_server_cache[cache_key] = replace(fetched, fetch_times=fetch_times)
+        return _auth_server_cache[cache_key]
+
+
+async def _fetch_auth_server(base: str) -> _AuthServer | None:
+    url = urljoin(base, ".well-known/openid-configuration")
     try:
         async with httpx.AsyncClient(timeout=5.0) as http_client:
             response = await http_client.get(url)
@@ -141,7 +197,13 @@ async def get_jwks_keyset(request: Request) -> KeySet | None:
         logger.warning("Failed to fetch %s: %s", url, exc)
         return None
 
-    url = oid_config["jwks_uri"]
+    # Without an issuer to compare against we could only check signatures, which
+    # would accept a token from any auth-api instance that shares the key.
+    issuer = oid_config.get("issuer")
+    url = oid_config.get("jwks_uri")
+    if not issuer or not url:
+        logger.warning("Discovery document at %s lacks issuer or jwks_uri", base)
+        return None
     try:
         async with httpx.AsyncClient(timeout=5.0) as http_client:
             response = await http_client.get(url)
@@ -153,21 +215,43 @@ async def get_jwks_keyset(request: Request) -> KeySet | None:
 
     try:
         keyset = KeySet.import_key_set(jwks_dict)
-        _jwks_keyset_cache[cache_key] = keyset
-        return keyset
     except Exception as exc:
         logger.warning("Failed to parse JWKS: %s", exc)
         return None
+    return _AuthServer(issuer=issuer, keyset=keyset)
+
+
+def _token_kid(token: str) -> str | None:
+    try:
+        kid = jws.extract_compact(token.encode()).headers().get("kid")
+    except JoseError:
+        return None  # not a JWS at all; jwt.decode() below says so properly
+    return kid if isinstance(kid, str) else None
+
+
+def _knows_kid(keyset: KeySet, kid: str) -> bool:
+    return any(key.kid == kid for key in keyset.keys)
 
 
 async def decode_access_token(token: str, request: Request) -> dict[str, Any]:
-    keyset = await get_jwks_keyset(request)
-    if keyset is None:
+    server = await get_auth_server(request)
+    if server is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Token validation unavailable")
 
+    kid = _token_kid(token)
+    if kid and not _knows_kid(server.keyset, kid):
+        server = await get_auth_server(request, refresh=True) or server
+
     try:
-        token_obj = jwt.decode(token, keyset)
-        registry = jwt.JWTClaimsRegistry(leeway=30)
+        token_obj = jwt.decode(token, server.keyset)
+        # A valid signature only says which key signed it. iss pins the auth-api
+        # instance, so another environment's tokens fail even if it shared our key;
+        # aud excludes tokens auth-api mints for other purposes.
+        registry = jwt.JWTClaimsRegistry(
+            leeway=30,
+            iss={"essential": True, "value": server.issuer},
+            aud={"essential": True, "value": settings.OIDC_AUDIENCE},
+        )
         registry.validate(token_obj.claims)
         return dict(token_obj.claims)
     except Exception as exc:
@@ -287,5 +371,10 @@ async def require_auth_user(request: Request) -> AuthUser:
         scouterna_email=claims.get("scouterna_email"),
     )
     await track_user(user.preferred_username or user.member_no)
+    # auth-api gives an impersonated session the sub "impersonated:<member_no>".
+    # Its requests are a developer's, not the member's, so they don't count as the
+    # member having used the app (#48).
+    if not str(claims.get("sub") or "").startswith("impersonated:"):
+        record_last_seen(user.member_no)
     _store_token_values(user)
     return user

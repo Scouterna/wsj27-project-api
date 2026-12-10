@@ -10,10 +10,11 @@ who removed, so the notes keep the history.
 
 Who may reach a case is decided by its `type`, its `secrecy_level` and its
 `extra_access` list; the rules are spelled out at the top of the internal helpers. Each
-type in `CASE_TYPES` names the role it needs, and an `avdelning` case is also
+type in `CASE_TYPES` names the roles that give it, and an `avdelning` case is also
 limited to the leaders of its own troop. A case the caller may not reach answers
 404, the same as one that does not exist. A closed case can be reopened, and
-nothing else about it can be changed until it is.
+nothing else about it can be changed until it is. Closing and reopening each
+add a note saying so, since reopening clears who closed the case and when.
 
 Value rules (`type`, `secrecy_level` range) are deliberately enforced here in
 code, not as DB CHECK constraints: the schema is still in flux, and
@@ -66,10 +67,20 @@ ATTACHMENT_DIR = settings.PERSIST_DIR / "attachments"
 # Above twice this, Pillow refuses to decode at all; a 48 MP phone photo is well below.
 Image.MAX_IMAGE_PIXELS = 50_000_000
 
-# Finite but extendable set of case types, each with the role a caller needs for it.
-# An avdelning case needs the leader role for its own troop: wsj27:al:17 reaches
-# troop 17's cases, and a bare wsj27:al reaches none.
-CASE_TYPES = {"hälsa": "wsj27:cmt:support:halsa", "cmt": "wsj27:cmt", "avdelning": "wsj27:al"}
+# Finite but extendable set of case types, each with the roles that give it; any one
+# of them is enough. An avdelning case needs the leader role for its own troop:
+# wsj27:al:17 reaches troop 17's cases, and a bare wsj27:al reaches none.
+CASE_TYPES = {
+    "hälsa": ["wsj27:cmt:support:halsa"],
+    "avdelningssupport": [
+        "wsj27:cmt:support:avdelningssupport",
+        "wsj27:cmt:support:specialsupport",
+        "wsj27:cmt:support:fa",
+        "wsj27:cmt:support:fa-cet",
+    ],
+    "cmt": ["wsj27:cmt"],
+    "avdelning": ["wsj27:al"],
+}
 
 
 class CaseCreate(BaseModel):
@@ -345,31 +356,56 @@ async def db_update_about_person_ids(
         )
 
 
-async def db_close_case(case_id: int, closed_by_id: int):
-    """None if it was closed already."""
-    return await db_fetchrow(
-        """
-        UPDATE cases
-        SET closed = true, closed_at = NOW(), closed_by_id = $2
-        WHERE id = $1 AND NOT closed
-        RETURNING *
-        """,
-        case_id,
-        closed_by_id,
-    )
+async def db_close_case(case_id: int, closed_by_id: int, secrecy_level: int):
+    """Close the case and add the note that says so, in one transaction. None if it was closed already.
+
+    NOW() is the same all through a transaction, so latest_note_at is the note's created_at.
+    """
+    async with db_transaction() as conn:
+        row = await conn.fetchrow(
+            """
+            UPDATE cases
+            SET closed = true, closed_at = NOW(), closed_by_id = $2, latest_note_at = NOW()
+            WHERE id = $1 AND NOT closed
+            RETURNING *
+            """,
+            case_id,
+            closed_by_id,
+        )
+        if row is not None:
+            await conn.execute(
+                "INSERT INTO case_notes (case_id, creator_id, secrecy_level, title, note) VALUES ($1, $2, $3, $4, $5)",
+                case_id,
+                closed_by_id,
+                secrecy_level,
+                "Closed the case",  # what Campfire recognizes the note by
+                "Avslutade ärendet",  # what it shows until it does
+            )
+        return row
 
 
-async def db_reopen_case(case_id: int):
-    """None if it was open already."""
-    return await db_fetchrow(
-        """
-        UPDATE cases
-        SET closed = false, closed_at = NULL, closed_by_id = NULL
-        WHERE id = $1 AND closed
-        RETURNING *
-        """,
-        case_id,
-    )
+async def db_reopen_case(case_id: int, reopened_by_id: int, secrecy_level: int):
+    """Reopen the case and add the note that says so, in one transaction. None if it was open already."""
+    async with db_transaction() as conn:
+        row = await conn.fetchrow(
+            """
+            UPDATE cases
+            SET closed = false, closed_at = NULL, closed_by_id = NULL, latest_note_at = NOW()
+            WHERE id = $1 AND closed
+            RETURNING *
+            """,
+            case_id,
+        )
+        if row is not None:
+            await conn.execute(
+                "INSERT INTO case_notes (case_id, creator_id, secrecy_level, title, note) VALUES ($1, $2, $3, $4, $5)",
+                case_id,
+                reopened_by_id,
+                secrecy_level,
+                "Reopened the case",  # what Campfire recognizes the note by
+                "Återöppnade ärendet",  # what it shows until it does
+            )
+        return row
 
 
 # Notes
@@ -482,8 +518,8 @@ def _types_for(user: AuthUser) -> list[str]:
     """The types the user may create cases of. With none, all of /cases is closed to them."""
     return [
         case_type
-        for case_type, role in CASE_TYPES.items()
-        if user.has_role(role) and (case_type != "avdelning" or user.role_suffixes("wsj27:al"))
+        for case_type, roles in CASE_TYPES.items()
+        if user.has_any_role(roles) and (case_type != "avdelning" or user.role_suffixes("wsj27:al"))
     ]
 
 
@@ -491,7 +527,7 @@ def _holds_role(user: AuthUser, case_type: str, troop: str) -> bool:
     """Holds the role that a case of this type, for this troop, needs."""
     if case_type == "avdelning":
         return user.has_role(f"wsj27:al:{troop}")
-    return case_type in CASE_TYPES and user.has_role(CASE_TYPES[case_type])
+    return case_type in CASE_TYPES and user.has_any_role(CASE_TYPES[case_type])
 
 
 def _is_role_holder(user: AuthUser, case) -> bool:
@@ -702,7 +738,10 @@ async def list_cases(
     response_model=Case,
     status_code=status.HTTP_200_OK,
     summary="Close a case",
-    description="Sets `closed`, `closed_at` and `closed_by_id` (to the caller). Closed cases reject new notes.",
+    description=(
+        "Sets `closed`, `closed_at` and `closed_by_id` (to the caller), and adds a note by the caller, "
+        "at the case's level, titled `Closed the case`. Closed cases reject new notes."
+    ),
     responses={
         200: {"description": "The closed case."},
         404: {"description": "No case with this id that the caller can reach."},
@@ -710,7 +749,7 @@ async def list_cases(
     },
 )
 async def close_case(case_id: int, case=Depends(_open_case), user: AuthUser = Depends(_require_case_user)):
-    row = await db_close_case(case_id, user.user_id)
+    row = await db_close_case(case_id, user.user_id, case["secrecy_level"])
     if row is None:  # closed since it was looked up
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Case is closed")
     return Case(**row)
@@ -721,17 +760,20 @@ async def close_case(case_id: int, case=Depends(_open_case), user: AuthUser = De
     response_model=Case,
     status_code=status.HTTP_200_OK,
     summary="Reopen a case",
-    description="Clears `closed`, `closed_at` and `closed_by_id`.",
+    description=(
+        "Clears `closed`, `closed_at` and `closed_by_id`, and adds a note by the caller, "
+        "at the case's level, titled `Reopened the case`."
+    ),
     responses={
         200: {"description": "The reopened case."},
         404: {"description": "No case with this id that the caller can reach."},
         409: {"description": "The case is not closed."},
     },
 )
-async def reopen_case(case_id: int, case=Depends(_case)):
+async def reopen_case(case_id: int, case=Depends(_case), user: AuthUser = Depends(_require_case_user)):
     if not case["closed"]:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Case is not closed")
-    row = await db_reopen_case(case_id)
+    row = await db_reopen_case(case_id, user.user_id, case["secrecy_level"])
     if row is None:  # reopened since it was looked up
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Case is not closed")
     return Case(**row)
