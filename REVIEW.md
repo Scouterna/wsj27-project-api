@@ -23,6 +23,11 @@ General rules are in CLAUDE.md and README.md.
 - A troop has 4 leaders (one has 5). Two leaders answering the same troop poll at
   the same moment is rare; the last answer wins by design.
 
+## Cases
+
+- Pictures attached to notes are mostly phone photos. Screenshots and drawings,
+  and pictures with transparency, are uncommon.
+
 ## Deployment
 
 - Kubernetes, one API pod per environment. A rolling update briefly runs the old
