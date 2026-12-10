@@ -1,7 +1,8 @@
 # wsj27-project-api — git workflow
 
 Currently only one maintainer (Håkan). Two long-lived branches, no PRs yet
-(deliberately deferred — see "Later" below; don't assume they're in place).
+(deferred until things stabilize; `pull_request` builds already run, and the
+branch model below already has the one-branch-per-merge shape PRs need).
 Work is tracked on the shared WSJ27 GitHub project; how agents use it is in the
 `github-project` memory of the WSJ27 parent store, imported by `../CLAUDE.md`.
 
@@ -20,9 +21,8 @@ reaches `main` one feature branch at a time, never as "whatever is in `dev`".
   goes here only once Campfire work that uses it is in progress, so Joakim can
   build against the real API, demonstrations run in dev, and the API docs there
   are live. Until then it stays on its local branch. Every push to `dev` makes
-  CI publish `:dev`. In the dev environment,
-  ArgoCD Image Updater notices the new image and rolls it out within a few
-  minutes. Nothing else is needed, so no `rollout restart`.
+  CI publish `:dev`, and ArgoCD Image Updater rolls it out in the dev
+  environment within a few minutes. No `rollout restart` needed.
   - `dev` only ever receives **merges**: of feature branches, and of `main`
     after a release. **Never commit directly on `dev`**, not even a small fix.
     A fix to a feature goes on that feature's branch, which is merged into `dev`
@@ -30,8 +30,7 @@ reaches `main` one feature branch at a time, never as "whatever is in `dev`".
     under it along.
   - Taking something back out of `dev` (it isn't wanted after all, or must wait)
     is a `git revert` of its merge commit **on `dev` only**. That revert never
-    reaches `main`, because `dev` is never promoted. If the feature returns
-    later, revert the revert; merging the branch again would do nothing.
+    reaches `main`, because `dev` is never promoted (recipe below).
 - **`feat/<issue>-<slug>`** (or `fix/`) — for example `feat/16-patrol-write`.
   The issue number in the name is what lets a release go from "issues #9 and
   #22" to branches. Cut from `main`, so each feature can be released on its own.
@@ -58,9 +57,11 @@ the issue's notes and tell Joakim before it's merged into `dev`, since it reache
 him there first.
 
 Prod runs the version pinned in `../wsj27-infra/k8s/prod/wsj27-project-api.yaml`.
-ArgoCD applies whatever is on wsj27-infra's `origin/main`. **Pushing a prod pin
-in wsj27-infra is always Håkan's manual step. Agents never push it.** Pushing to
-`dev`, or even to `main`, never touches prod by itself.
+ArgoCD applies whatever is on wsj27-infra's `origin/main`. **This repo's sessions
+never touch wsj27-infra**: no manifest edits, not even uncommitted ones, and no
+git command there that changes anything (reading is fine). All staging and prod
+pins are made from the wsj27-infra session. Pushing to `dev`, or even to `main`,
+never touches prod by itself.
 
 ## Release
 
@@ -103,12 +104,8 @@ say so.
 
 A released branch can be deleted once its tag is pushed.
 
-Staging, the prod pin, and the board are in the `release-to-staging` skill:
-staging gets the tag first, and prod gets the same pin once staging accepted it.
-For a prod pin, change only the image tag in `k8s/prod/wsj27-project-api.yaml`,
-and commit it on wsj27-infra's `main` with a one-line message
-(`chore(k8s): bump wsj27-project-api to v1.2.0`). **Do not push it.** Tell Håkan
-the commit is ready. His push is what rolls prod.
+Handing the tag to the infra session, the smoke test, and the board are in the
+`release-to-staging` skill.
 
 ## Recipes
 
@@ -126,14 +123,12 @@ git checkout -b feat/2-avatar
 # ...commit... and write "Needs #1" in #2's notes
 ```
 
-**Bring it into dev once Campfire work that uses it is in progress, and again
-after every new commit on it:**
+**Bring it into dev (and again after each new commit on it):**
 ```bash
 git checkout dev && git pull
 git merge --no-edit feat/16-patrol-write
 git push origin dev
 ```
-CI publishes `:dev`, and the dev environment picks it up by itself.
 
 **Take it back out of dev:**
 ```bash
@@ -142,8 +137,8 @@ git log --merges --oneline --grep 'feat/16-patrol-write'   # find its merges
 git revert -m 1 <merge>          # newest first, if it was merged more than once
 git push origin dev
 ```
-When it returns: `git revert <that revert>` on `dev`, then merge the branch for
-anything newer.
+When it returns: `git revert <that revert>` on `dev` (merging the branch again
+would do nothing), then merge the branch for anything newer.
 
 **Hotfix straight to prod:**
 ```bash
@@ -154,9 +149,3 @@ git checkout main
 git merge --no-edit hotfix/40-auth-thing
 ```
 Run "Release", which ends by merging `main` into `dev`.
-
-## Later (not yet in place)
-
-- Switch `feat/... → main` merges to GitHub PRs once things stabilize — no CI
-  change needed, `pull_request` builds already run. The branch model above
-  already has the shape PRs need: one feature branch per merge into `main`.
