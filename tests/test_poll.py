@@ -170,9 +170,14 @@ class FakeDatabase:
             case "SELECT", "polls":  # ORDER BY opens_at DESC, id DESC
                 return sorted(self.polls, key=lambda p: (p["opens_at"], p["id"]), reverse=True)
             case "SELECT", "poll_responses" if "r.troop = $1" in statement.sql:  # one troop's, in all polls
-                return [r for r in self.responses if r["troop"] == args[0]]
-            case "SELECT", "poll_responses":
-                return [r for r in self.responses if r["poll_id"] == args[0]]
+                # JOIN polls ... ORDER BY p.opens_at, p.id
+                rows = [(self._poll(r["poll_id"]), r) for r in self.responses if r["troop"] == args[0]]
+                return [
+                    r for p, r in sorted((pr for pr in rows if pr[0]), key=lambda pr: (pr[0]["opens_at"], pr[0]["id"]))
+                ]
+            case "SELECT", "poll_responses":  # ORDER BY length(troop), troop, responded_at, id
+                rows = [r for r in self.responses if r["poll_id"] == args[0]]
+                return sorted(rows, key=lambda r: (len(r["troop"] or ""), r["troop"] or "", r["responded_at"], r["id"]))
         raise AssertionError(f"Unexpected statement: {statement.sql}")
 
     async def execute(self, sql: str, *args):
@@ -530,7 +535,7 @@ def test_only_troops_that_have_responded_are_listed(db):
 )
 def test_cmt_sees_every_troops_response_and_a_leader_their_own(db, roles, troops):
     db.polls = [_poll()]
-    db.responses = [_response(troop=troop) for troop in ("1", "2", "10")]
+    db.responses = [_response(troop=troop) for troop in ("10", "2", "1")]  # listed in troop number order
     assert [r["troop"] for r in _client(*roles).get("/polls/1/responses").json()] == troops
 
 
@@ -675,6 +680,7 @@ def test_message_text_gives_the_closing_time_in_swedish_time_and_the_link(db, cl
         ("Kommer du?", "Ny avstämning: Kommer du? Svara"),
         ("Klart!  ", "Ny avstämning: Klart! Svara"),
         ("Version 2.", "Ny avstämning: Version 2. Svara"),
+        ("\x1c", "Ny avstämning: . Svara"),  # passes the \S check, but rstrip() takes it all
     ],
 )
 def test_a_title_that_ends_a_sentence_gets_no_full_stop_after_it(db, clock, posted, title, start):
@@ -683,7 +689,9 @@ def test_a_title_that_ends_a_sentence_gets_no_full_stop_after_it(db, clock, post
     assert posted[0][1].startswith(start)
 
 
-def test_a_troops_responses_come_from_every_poll_and_only_that_troop(db):
+def test_a_troops_responses_come_from_every_poll_and_only_that_troop_the_poll_that_opened_first_first(db):
+    # Poll 2 opened before poll 1, so its response comes first.
+    db.polls = [_poll(id=1), _poll(id=2, opens_at=_at(-30), closes_at=_at(-20))]
     db.responses = [
         _response(poll_id=1, troop="10", status="grön"),
         _response(poll_id=1, troop="1", status="röd"),
@@ -691,8 +699,8 @@ def test_a_troops_responses_come_from_every_poll_and_only_that_troop(db):
     ]
     listed = _client(CMT).get("/polls/troops/10/responses").json()
     assert [(r["poll_id"], r["troop"], r["status"], r["comment"]) for r in listed] == [
-        (1, "10", "grön", ""),
         (2, "10", "gul", "Trötta"),
+        (1, "10", "grön", ""),
     ]
     assert _client(CMT).get("/polls/troops/99/responses").json() == []
 
@@ -835,6 +843,7 @@ def test_an_individual_polls_responses_go_to_the_head_and_the_creator_and_others
 
 
 def test_a_troops_responses_leave_out_individual_polls(db):
+    db.polls = [_poll(id=1), _individual(id=2)]
     db.responses = [_response(poll_id=1, troop="1"), _response(poll_id=2, troop=None, respondent_id=1000001)]
     assert [r["poll_id"] for r in _client(LEADER_1).get("/polls/troops/1/responses").json()] == [1]
 
