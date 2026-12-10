@@ -29,9 +29,11 @@ fall due, at the points in `MESSAGES`. The first tells everyone in the poll that
 it has opened, unless the poll has `opening_message` turned off; the later ones
 remind those who have not responded, unless the poll has `reminders` turned off.
 The poll's `messages_sent` counts how many have fallen due, sent or, when turned
-off, passed over; one turned on after its time is not sent. A message is claimed by counting it before it is
-sent, so it goes out once, also across restarts and with several pods. After
-downtime every message that fell due is sent, in order.
+off, passed over; one turned on after the loop has passed its time is not sent.
+The loop passes it within a minute of its time, so one turned on in that minute
+still goes out. A message is claimed by counting it before it is sent, so it
+goes out once, also across restarts and with several pods. After downtime every
+message that fell due is sent, in order.
 
 Each response also gets a receipt, `RECEIPT`, to those who gave it: the troop's
 leader channel for a troop poll, the person for an individual poll.
@@ -395,7 +397,7 @@ def _message(poll, text: str) -> str:
     closes_text = f"{WEEKDAYS[closes.weekday()]} {closes.day} {MONTHS[closes.month - 1]} kl. {closes:%H:%M}"
     title = poll["title"].rstrip()
     # A title that ends a sentence itself, like "Kommer du?", takes no full stop after it.
-    if title[-1] in ".?!":
+    if title.endswith((".", "?", "!")):
         text = text.replace("{title}.", "{title}")
     message = text.format(title=title, closes=closes_text)
     if settings.CAMPFIRE_URL:
@@ -576,7 +578,8 @@ async def get_poll(poll_id: int, poll=Depends(_poll)):
         "Changes the fields that are given and leaves the others. A poll that is open can still get a new "
         "`closes_at`, also one that closes it now, and have `opening_message` and `reminders` turned on or "
         "off, but not get a new `opens_at`, `options` or `audience`. Messages whose time has passed are not "
-        "sent again, also ones that were turned off then and are turned on later. The "
+        "sent again, also ones that were turned off then and are turned on later. A message is passed within a "
+        "minute of its time, so one turned on in that minute still goes out. The "
         "type never changes, and only an individual poll has an audience. A field sent with the value the poll "
         "already has is no change, so a poll read with GET can be sent back with only `closes_at` changed."
     ),
