@@ -812,6 +812,21 @@ def test_a_picture_is_stored_upright_scaled_down_and_without_its_exif(db, attach
     assert [write.table for write in db.writes] == ["case_note_attachments"]
 
 
+@pytest.mark.parametrize(("mode", "clear", "ink"), [("RGBA", (0, 0, 0, 0), (0, 0, 0, 255)), ("LA", (0, 0), (0, 255))])
+def test_a_transparent_picture_is_stored_on_white(mode, clear, ink, db, attachment_dir):
+    # Black drawn on transparent black, as many tools save it: without a background, all of it turns black.
+    roles, case = _as("role holder")
+    db.cases, db.notes = [case], [_note(creator_id=ME)]
+    drawing = Image.new(mode, (40, 30), clear)
+    drawing.paste(ink, (10, 10, 30, 20))
+    data = io.BytesIO()
+    drawing.save(data, "PNG")
+    assert _upload(_client(*roles), data.getvalue()).status_code == 201
+    picture = Image.open(attachment_dir / "1.jpg")
+    assert min(picture.getpixel((2, 2))) > 240  # the transparent corner, now white
+    assert max(picture.getpixel((20, 15))) < 15  # the drawing, still black
+
+
 @pytest.mark.parametrize(
     ("who", "note_fields", "status_code"),
     [
