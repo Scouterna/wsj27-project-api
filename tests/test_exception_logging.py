@@ -15,6 +15,14 @@ import pytest
 from app import scoutnet
 
 
+@pytest.fixture(autouse=True)
+def _live_scoutnet_settings(monkeypatch):
+    """As deployed, whatever a local src/.env says: an interval of 0 never schedules a refresh."""
+    monkeypatch.setattr(scoutnet.settings, "SCOUTNET_REFRESH_INTERVAL_HOURS", 1)
+    monkeypatch.setattr(scoutnet.settings, "SCOUTNET_DEV_CACHE", False)
+    monkeypatch.setattr(scoutnet.settings, "SCOUTNET_SNAPSHOT_DIR", None)
+
+
 class _Stop(Exception):
     """Ends the otherwise endless refresh loop once the retry has run."""
 
