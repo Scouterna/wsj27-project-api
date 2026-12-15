@@ -87,7 +87,7 @@ QUESTION_KEYS: dict[str, str] = {
     "90979": "emergencyContact1Relation",
     "90980": "emergencyContact2Name",
     "90981": "emergencyContact2Email",
-    "90982": "emergencyContact2Phone",
+    "123754": "emergencyContact2Phone",
     "90983": "emergencyContact2Relation",
     "85101": "nextOfKin1Name",
     "85102": "nextOfKin1Email",
