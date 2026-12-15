@@ -18,6 +18,7 @@ import pytest
 
 from app import active_users
 from app import authenctication as auth
+from app.db import WSJ27ProjectError
 
 
 @pytest.fixture
@@ -27,14 +28,14 @@ def db(monkeypatch):
 
     async def _fake_upsert(seen):
         if state.fail:
-            raise ConnectionError("Postgres is down")
+            raise WSJ27ProjectError("Database unavailable: ConnectionRefusedError")  # As db.py raises it
         state.writes.append(dict(seen))
         for member, at in seen.items():
             state.table[member] = max(at, state.table.get(member, 0))
 
     async def _fake_list():
         if state.fail:
-            raise ConnectionError("Postgres is down")
+            raise WSJ27ProjectError("Database unavailable: ConnectionRefusedError")
         return dict(state.table)
 
     monkeypatch.setattr(active_users, "db_upsert_last_seen", _fake_upsert)
@@ -101,7 +102,9 @@ def test_a_failed_flush_is_logged_and_written_by_the_next_one(db, caplog):
     db.fail = True
     with caplog.at_level(logging.WARNING):
         _flush()  # Must not raise.
-    assert "Failed to write or read last seen times" in caplog.text
+    [record] = [r for r in caplog.records if r.getMessage().startswith("Failed to write or read last seen times")]
+    # The database being away is expected: a warning, and no traceback for the log alert.
+    assert (record.levelno, record.exc_info) == (logging.WARNING, None)
     assert active_users.last_seen(3073781) is not None  # Still shown meanwhile.
 
     db.fail = False

@@ -19,11 +19,10 @@ import logging
 import time
 from datetime import UTC, datetime
 
-import asyncpg
 from prometheus_client import Gauge
 
 from .config import get_settings
-from .db import db_configured, db_execute, db_fetch
+from .db import WSJ27ProjectError, db_configured, db_execute, db_fetch
 
 logger = logging.getLogger(__name__)
 
@@ -183,16 +182,10 @@ async def flush_last_seen() -> None:
         for member, seen in (await db_list_last_seen()).items():
             if seen > _seen_at.get(member, 0):
                 _seen_at[member] = seen
-    # The database being away (down, restarting, unreachable) is a warning. An
-    # SQL error - a missing table, a lost privilege - does not fix itself, so it
-    # gets a traceback below.
-    except (
-        asyncpg.PostgresConnectionError,
-        asyncpg.OperatorInterventionError,
-        asyncpg.InterfaceError,
-        OSError,
-        TimeoutError,
-    ) as exc:
+    # The database being away (down, restarting) is a warning: db.py raises
+    # WSJ27ProjectError for exactly that. An SQL error - a missing table, a lost
+    # privilege - does not fix itself, so it gets a traceback below.
+    except WSJ27ProjectError as exc:
         logger.warning("Failed to write or read last seen times: %s: %s", type(exc).__name__, exc)
         _unwritten.update(members)
     except Exception:
