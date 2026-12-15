@@ -8,6 +8,8 @@ its place - so a participant record never carries `access_level` at all.
 
 import json
 
+import pytest
+
 from app.scoutnet import ProjectCache, ScoutnetProjectData
 from app.scoutnet_forms import scoutnet_forms_decoder
 
@@ -188,3 +190,24 @@ def test_a_template_entry_without_key_is_skipped(monkeypatch, tmp_path, caplog):
     partdata = _decode(_raw_participant(questions={"84942": "58000", "93961": "1"}), questions)
     assert partdata["contact_info"] == {}
     assert "question id 93961 has no key" in caplog.text
+
+
+def test_many_failing_registrations_fail_the_refresh_instead_of_emptying_the_cache():
+    """Something they share is wrong then; publishing the rest would replace a good cache with a gutted one."""
+    broken = [_raw_participant(member_no=1000000 + i, primary_membership_info=["not a dict"]) for i in range(11)]
+    with pytest.raises(RuntimeError, match="Decode failed for 11 registrations"):
+        _decode_all([_raw_participant(member_no=2000000), *broken])
+    with pytest.raises(RuntimeError, match="Decode failed for 1 registrations"):
+        _decode_all(broken[:1])
+
+
+def test_missing_sex_labels_fail_the_refresh():
+    project = ScoutnetProjectData(
+        project_id=1,
+        project_name="Test project",
+        groups={},
+        participants={"participants": {"1": _raw_participant()}, "labels": {}},
+        questions={"questions": {}},
+    )
+    with pytest.raises(KeyError):
+        scoutnet_forms_decoder([project], ProjectCache())

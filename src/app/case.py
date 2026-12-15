@@ -515,7 +515,13 @@ async def db_insert_attachment(
             height,
             len(picture),
         )
-        await asyncio.to_thread(_write_attachment, row["id"], picture, thumbnail)
+        # Inside the transaction, so a failed write leaves no row. But db.py takes
+        # an OSError inside a transaction for Postgres being away (503), and a full
+        # or read-only volume is not that: re-raise it as something else.
+        try:
+            await asyncio.to_thread(_write_attachment, row["id"], picture, thumbnail)
+        except OSError as exc:
+            raise RuntimeError(f"Could not write attachment {row['id']}: {exc}") from exc
         return row
 
 
@@ -671,7 +677,10 @@ def _process_picture(data: bytes) -> tuple[bytes, bytes, int, int]:
     """The picture and its thumbnail as fresh JPEGs, and the picture's size. ValueError if it is no picture."""
     try:
         image = Image.open(io.BytesIO(data), formats=["JPEG", "PNG", "WEBP"])
-        image = ImageOps.exif_transpose(image).convert("RGB")  # upright, before the EXIF is gone
+        image = ImageOps.exif_transpose(image)  # upright, before the EXIF is gone
+        if image.has_transparency_data:  # onto white, or what is transparent turns black, often like what is drawn
+            image = Image.alpha_composite(Image.new("RGBA", image.size, "white"), image.convert("RGBA"))
+        image = image.convert("RGB")
     except (OSError, Image.DecompressionBombError) as e:
         raise ValueError(str(e)) from e
     image.thumbnail((2048, 2048))

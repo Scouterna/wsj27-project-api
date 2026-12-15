@@ -443,20 +443,38 @@ def test_only_a_closed_case_can_be_reopened(who, closed, status_code, db):
 
 
 @pytest.mark.parametrize(
-    ("action", "closed", "title", "text"),
+    ("action", "closed", "sets", "args", "title", "text"),
     [
-        ("close", False, "Closed the case", "Avslutade ärendet"),
-        ("reopen", True, "Reopened the case", "Återöppnade ärendet"),
+        (
+            "close",
+            False,
+            "SET closed = true, closed_at = NOW(), closed_by_id = $2,",
+            (1, ME),
+            "Closed the case",
+            "Avslutade ärendet",
+        ),
+        (
+            "reopen",
+            True,
+            "SET closed = false, closed_at = NULL, closed_by_id = NULL,",
+            (1,),
+            "Reopened the case",
+            "Återöppnade ärendet",
+        ),
     ],
 )
 @pytest.mark.parametrize(("who", "level"), [("role holder", 4), ("grantee", 3)])
-def test_closing_and_reopening_add_a_note_that_says_so(action, closed, title, text, who, level, db):
+def test_closing_and_reopening_change_the_case_and_add_a_note_that_says_so(
+    action, closed, sets, args, title, text, who, level, db
+):
     roles, case = _as(who, closed=closed, secrecy_level=level)
     db.cases = [case]
     response = _client(*roles).post(f"/cases/1/{action}")
     assert response.status_code == 200
     case_update, note = db.writes
     assert (case_update.verb, case_update.table) == ("UPDATE", "cases")
+    # The fake hands back the row unchanged, so the SQL is where the change shows.
+    assert sets in case_update.sql and case_update.args == args
     assert "latest_note_at = NOW()" in case_update.sql
     assert (note.verb, note.table) == ("INSERT", "case_notes")
     # By the caller, at the case's level, so everyone who reaches the case reads it.
@@ -501,7 +519,9 @@ def test_a_case_is_stored_with_the_secrecy_level_sent_or_3(sent, stored):
     assert response.json()["secrecy_level"] == stored
 
 
-@pytest.mark.parametrize("role", [UNIT_SUPPORT, "wsj27:cmt:support:specialsupport", "wsj27:cmt:support:fa", "wsj27:cmt:support:fa-cet"])
+@pytest.mark.parametrize(
+    "role", [UNIT_SUPPORT, "wsj27:cmt:support:specialsupport", "wsj27:cmt:support:fa", "wsj27:cmt:support:fa-cet"]
+)
 def test_each_unit_support_role_creates_avdelningssupport_cases(role):
     response = _client(role).post("/cases", json=BODY | {"type": "avdelningssupport"})
     assert response.status_code == 201
@@ -852,6 +872,21 @@ def test_a_picture_is_stored_upright_scaled_down_and_without_its_exif(db, attach
     assert [write.table for write in db.writes] == ["case_note_attachments"]
 
 
+@pytest.mark.parametrize(("mode", "clear", "ink"), [("RGBA", (0, 0, 0, 0), (0, 0, 0, 255)), ("LA", (0, 0), (0, 255))])
+def test_a_transparent_picture_is_stored_on_white(mode, clear, ink, db, attachment_dir):
+    # Black drawn on transparent black, as many tools save it: without a background, all of it turns black.
+    roles, case = _as("role holder")
+    db.cases, db.notes = [case], [_note(creator_id=ME)]
+    drawing = Image.new(mode, (40, 30), clear)
+    drawing.paste(ink, (10, 10, 30, 20))
+    data = io.BytesIO()
+    drawing.save(data, "PNG")
+    assert _upload(_client(*roles), data.getvalue()).status_code == 201
+    picture = Image.open(attachment_dir / "1.jpg")
+    assert min(picture.getpixel((2, 2))) > 240  # the transparent corner, now white
+    assert max(picture.getpixel((20, 15))) < 15  # the drawing, still black
+
+
 @pytest.mark.parametrize(
     ("who", "note_fields", "status_code"),
     [
@@ -941,3 +976,30 @@ def test_the_note_list_carries_the_pictures_of_the_notes_in_it(who, seen, db):
     db.attachments = [_attachment(id=n, note_id=n) for n in (1, 2, 3)]
     response = _client(*roles).get("/cases/1/notes")
     assert {note["id"]: [a["id"] for a in note["attachments"]] for note in response.json()} == seen
+
+
+def test_a_failed_attachment_write_is_not_taken_for_the_database_being_away(monkeypatch, tmp_path):
+    """db.py answers an OSError inside a transaction with 503; a full or read-only volume must not get one."""
+    import asyncio
+
+    from app import db as db_module
+
+    class _Conn:
+        async def fetchrow(self, *args):
+            return {"id": 7}
+
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+
+    class _Pool:  # the real db_transaction() and _connection() run on top of this
+        @asynccontextmanager
+        async def acquire(self):
+            yield _Conn()
+
+    monkeypatch.setattr(db_module, "pg_pool", _Pool())
+    monkeypatch.setattr(case_module, "db_transaction", db_module.db_transaction)  # the real one, not the fake
+    (tmp_path / "a-file").write_text("")
+    monkeypatch.setattr(case_module, "ATTACHMENT_DIR", tmp_path / "a-file" / "attachments")  # mkdir fails
+    with pytest.raises(RuntimeError, match="Could not write attachment 7"):
+        asyncio.run(case_module.db_insert_attachment(1, 1, 1, "photo.jpg", 1, 1, b"jpeg", b"thumb"))

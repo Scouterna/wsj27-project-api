@@ -15,7 +15,7 @@ from .case import router as case_router
 
 # from . import oidc, roles
 from .config import get_settings
-from .db import close_db_connection, connect_to_db, db_configured
+from .db import WSJ27ProjectError, close_db_connection, connect_to_db, db_configured
 from .participants import router as participants_router
 from .poll import poll_init, poll_shutdown
 from .poll import router as poll_router
@@ -84,6 +84,19 @@ async def no_cache_headers(request: Request, call_next):
     response.headers["Pragma"] = "no-cache"
     response.headers["Expires"] = "0"
     return response
+
+
+# While Postgres restarts, requests that need it can't reach it. That is
+# temporary, not a bug: db.py raises WSJ27ProjectError for it, answered here with
+# 503 and a Retry-After, and one log line instead of a 500 with a traceback.
+@app.exception_handler(WSJ27ProjectError)
+async def database_unavailable(request: Request, exc: WSJ27ProjectError) -> JSONResponse:
+    logger.warning("%s %s: %s", request.method, request.url.path, exc)
+    return JSONResponse(
+        {"detail": "The database is unavailable, try again shortly"},
+        status_code=503,
+        headers={"Retry-After": "10"},
+    )
 
 
 # Participant listings run to megabytes of JSON with the same keys on every row.

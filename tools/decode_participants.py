@@ -46,8 +46,11 @@ def classify_form(question_ids: set[str], forms: dict[str, dict]) -> str | None:
 
 
 def decode_choice_value(qdef: dict, value_id: str) -> str | None:
-    """None when the id matches no option: an untouched radio - see the app's _decode_choice()."""
-    choice = qdef["choices"].get(str(value_id))
+    """None when the id matches no option: an untouched radio - see the app's _decode_choice().
+
+    Also None for a choice question that has no options at all, as 90982 had.
+    """
+    choice = (qdef.get("choices") or {}).get(str(value_id))
     return choice["option"] if choice else None
 
 

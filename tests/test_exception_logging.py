@@ -81,6 +81,8 @@ def test_only_scoutnet_failures_become_scoutnet_request_errors(monkeypatch):
         monkeypatch.setattr(scoutnet.httpx, "AsyncClient", _client(handler))
         with pytest.raises(scoutnet.ScoutnetRequestError):
             asyncio.run(scoutnet._scoutnet_get("https://scoutnet.example/api?key=secret"))
+    with pytest.raises(scoutnet.ScoutnetRequestError):  # httpx.InvalidURL, for a form URL Scoutnet sent
+        asyncio.run(scoutnet._scoutnet_get("https://scoutnet.example/api\x00"))
 
     def _bug(request):
         raise KeyError("a bug")  # Not RuntimeError: ScoutnetRequestError is one
