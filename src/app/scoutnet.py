@@ -104,8 +104,10 @@ def _save_cache_to_disk(path: Path) -> None:
         tmp.write_text(json.dumps(asdict(_project_cache)))
         tmp.rename(path)
         logger.info("Saved cache to disk: %d projects", len(_project_cache.projects))
-    except Exception as exc:
+    except OSError as exc:
         logger.warning("Failed to save cache to disk: %s", exc)
+    except Exception:
+        logger.exception("Failed to save cache to disk")
 
 
 def _load_cache_from_disk(path: Path) -> bool:
@@ -129,8 +131,11 @@ def _load_cache_from_disk(path: Path) -> bool:
         }
         logger.info("Loaded cache from disk: %d projects", len(_project_cache.projects))
         return True
-    except Exception as exc:
+    except (OSError, json.JSONDecodeError) as exc:  # No file yet, or a half-written one
         logger.warning("Failed to load cache from disk: %s", exc)
+        return False
+    except Exception:
+        logger.exception("Failed to load cache from disk")
         return False
 
 
@@ -264,13 +269,18 @@ async def _scheduled_cache_refresh() -> None:
         # cache keeps serving the previous fetch throughout.
         delay = REFRESH_RETRY_MIN
         while True:
+            # Scoutnet being unreachable is expected now and then: a warning.
+            # Anything else is a bug that comes back on every retry until it is
+            # fixed, so it is logged with its traceback for the log alert to see.
             try:
                 await _update_project_cache()
                 break
+            except ScoutnetRequestError:
+                logger.warning("Cache refresh failed, Scoutnet unavailable, retrying in %d s", delay)
             except Exception:
-                logger.error("Cache refresh failed, retrying in %d s", delay)
-                await asyncio.sleep(delay)
-                delay = min(delay * 2, REFRESH_RETRY_MAX)
+                logger.exception("Cache refresh failed, retrying in %d s", delay)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, REFRESH_RETRY_MAX)
 
 
 async def scoutnet_init() -> None:
@@ -372,9 +382,11 @@ async def _scoutnet_get(url) -> dict:
             response = await http_client.get(url)
             response.raise_for_status()
             return response.json()
-    except Exception as exc:
+    # Unreachable, an error status, or not JSON: Scoutnet's problem, and the
+    # callers fall back on the cache. Anything else is a bug and is not caught.
+    except (httpx.HTTPError, ValueError) as exc:
         url_path = url.split("?")[0]  # Strip query params (API keys)
-        logger.error("Failed to fetch %s: %s: %s", url_path, type(exc).__name__, exc)
+        logger.warning("Failed to fetch %s: %s: %s", url_path, type(exc).__name__, exc)
         raise ScoutnetRequestError(f"Scoutnet request failed: {url_path}") from exc
 
 
@@ -526,5 +538,8 @@ async def scoutnet_refresh(user: AuthUser = Depends(require_auth_user)):
         raise HTTPException(status_code=409, detail="Serving a frozen Scoutnet snapshot; refresh is disabled")
     try:
         await _update_project_cache()
-    except Exception:
+    except ScoutnetRequestError:
         raise HTTPException(status_code=500, detail="Cache refresh failed - Scoutnet unavailable")
+    except Exception:
+        logger.exception("Cache refresh requested by %s failed", user.member_no)
+        raise HTTPException(status_code=500, detail="Cache refresh failed")
