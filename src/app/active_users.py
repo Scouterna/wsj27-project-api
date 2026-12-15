@@ -19,6 +19,7 @@ import logging
 import time
 from datetime import UTC, datetime
 
+import asyncpg
 from prometheus_client import Gauge
 
 from .config import get_settings
@@ -182,8 +183,20 @@ async def flush_last_seen() -> None:
         for member, seen in (await db_list_last_seen()).items():
             if seen > _seen_at.get(member, 0):
                 _seen_at[member] = seen
-    except Exception as exc:
+    # The database being away (down, restarting, unreachable) is a warning. An
+    # SQL error - a missing table, a lost privilege - does not fix itself, so it
+    # gets a traceback below.
+    except (
+        asyncpg.PostgresConnectionError,
+        asyncpg.OperatorInterventionError,
+        asyncpg.InterfaceError,
+        OSError,
+        TimeoutError,
+    ) as exc:
         logger.warning("Failed to write or read last seen times: %s: %s", type(exc).__name__, exc)
+        _unwritten.update(members)
+    except Exception:
+        logger.exception("Failed to write or read last seen times")
         _unwritten.update(members)
 
 
