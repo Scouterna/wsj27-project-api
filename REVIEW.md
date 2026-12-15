@@ -46,6 +46,16 @@ General rules are in CLAUDE.md and README.md.
   claim and send can drop one. Delivery is a logging-only stub for now.
 - Last-seen times are kept in memory and written every 5 minutes; a crash loses at
   most 5 minutes of them.
+- Races between two requests in the same second are accepted where the worst
+  outcome is small and needs no repair: a last write winning over another, an
+  eleventh picture on a note when two uploads cross the limit, or a write that
+  passed its access or open-case check just before access was removed or the case
+  closed. Report a race only if it can corrupt data, leak data, or happen often.
+- A note the caller may not read still moves its case's `latest_note_at`. Users
+  know that they don't always see every note.
+- Note pictures are sent with `Cache-Control: private, max-age=31536000, immutable`.
+  A stored picture never changes, and someone who later loses access has already
+  seen it.
 - Tests run against a fake database; there are no Postgres-backed tests. Report a
   case where the fake hides a real difference in the changed code, not the general
   absence of Postgres tests.
