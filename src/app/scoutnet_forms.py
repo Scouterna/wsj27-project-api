@@ -289,10 +289,13 @@ def scoutnet_forms_decoder(
 
     project = all_project_data[0]  # We only have one project here. So we split into groups based on response
     pdata = project.participants["participants"]
-    labels = project.participants["labels"]
+    # Shared by every registration, so read outside the per-registration guard
+    # below: if it is missing, the whole refresh fails and the old cache stays.
+    sex_labels = project.participants["labels"]["sex"]
     qdefs = project.questions["questions"]  # qid -> definition, both forms merged
     templates = _load_templates(qdefs)
     unmapped: Counter = Counter()  # choice answers that match no option, summarised below
+    failed = 0  # registrations left out by the guard below
     logger.debug("Processing %s participants for project %s", len(pdata), project.project_name)
 
     for p in pdata.values():
@@ -370,7 +373,7 @@ def scoutnet_forms_decoder(
                 "name": f"{p['first_name']} {p['last_name']}",
                 "member_no": member_no,
                 "born": p["date_of_birth"],
-                "sex": labels["sex"].get(p["sex"], ""),
+                "sex": sex_labels.get(p["sex"], ""),
                 "member_group": p["primary_membership_info"]["group_name"] if p["primary_membership_info"] else "",
                 "email": p["primary_email"],
                 "mobile": p["contact_info"].get("1") if p["contact_info"] else None,
@@ -388,6 +391,13 @@ def scoutnet_forms_decoder(
             participants[member_no] = partdata
         except Exception:
             logger.exception("Participant decode failed - member %s left out", p.get("member_no"))
+            failed += 1
+
+    # The guard is for one odd registration. When many fail, or all of them, the
+    # cause is something they share - publishing what is left would replace the
+    # good cache with a gutted one. Fail the refresh instead and keep the old.
+    if failed > 10 or (failed and not participants):
+        raise RuntimeError(f"Decode failed for {failed} registrations - keeping the previous cache")
 
     if unmapped:
         logger.warning(

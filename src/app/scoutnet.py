@@ -384,7 +384,7 @@ async def _scoutnet_get(url) -> dict:
             return response.json()
     # Unreachable, an error status, or not JSON: Scoutnet's problem, and the
     # callers fall back on the cache. Anything else is a bug and is not caught.
-    except (httpx.HTTPError, ValueError) as exc:
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:  # InvalidURL: a form URL Scoutnet sent
         url_path = url.split("?")[0]  # Strip query params (API keys)
         logger.warning("Failed to fetch %s: %s: %s", url_path, type(exc).__name__, exc)
         raise ScoutnetRequestError(f"Scoutnet request failed: {url_path}") from exc

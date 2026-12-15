@@ -480,7 +480,13 @@ async def db_insert_attachment(
             height,
             len(picture),
         )
-        await asyncio.to_thread(_write_attachment, row["id"], picture, thumbnail)
+        # Inside the transaction, so a failed write leaves no row. But db.py takes
+        # an OSError inside a transaction for Postgres being away (503), and a full
+        # or read-only volume is not that: re-raise it as something else.
+        try:
+            await asyncio.to_thread(_write_attachment, row["id"], picture, thumbnail)
+        except OSError as exc:
+            raise RuntimeError(f"Could not write attachment {row['id']}: {exc}") from exc
         return row
 
 

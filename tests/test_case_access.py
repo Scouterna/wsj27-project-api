@@ -519,7 +519,9 @@ def test_a_case_is_stored_with_the_secrecy_level_sent_or_3(sent, stored):
     assert response.json()["secrecy_level"] == stored
 
 
-@pytest.mark.parametrize("role", [UNIT_SUPPORT, "wsj27:cmt:support:specialsupport", "wsj27:cmt:support:fa", "wsj27:cmt:support:fa-cet"])
+@pytest.mark.parametrize(
+    "role", [UNIT_SUPPORT, "wsj27:cmt:support:specialsupport", "wsj27:cmt:support:fa", "wsj27:cmt:support:fa-cet"]
+)
 def test_each_unit_support_role_creates_avdelningssupport_cases(role):
     response = _client(role).post("/cases", json=BODY | {"type": "avdelningssupport"})
     assert response.status_code == 201
@@ -934,3 +936,30 @@ def test_the_note_list_carries_the_pictures_of_the_notes_in_it(who, seen, db):
     db.attachments = [_attachment(id=n, note_id=n) for n in (1, 2, 3)]
     response = _client(*roles).get("/cases/1/notes")
     assert {note["id"]: [a["id"] for a in note["attachments"]] for note in response.json()} == seen
+
+
+def test_a_failed_attachment_write_is_not_taken_for_the_database_being_away(monkeypatch, tmp_path):
+    """db.py answers an OSError inside a transaction with 503; a full or read-only volume must not get one."""
+    import asyncio
+
+    from app import db as db_module
+
+    class _Conn:
+        async def fetchrow(self, *args):
+            return {"id": 7}
+
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+
+    class _Pool:  # the real db_transaction() and _connection() run on top of this
+        @asynccontextmanager
+        async def acquire(self):
+            yield _Conn()
+
+    monkeypatch.setattr(db_module, "pg_pool", _Pool())
+    monkeypatch.setattr(case_module, "db_transaction", db_module.db_transaction)  # the real one, not the fake
+    (tmp_path / "a-file").write_text("")
+    monkeypatch.setattr(case_module, "ATTACHMENT_DIR", tmp_path / "a-file" / "attachments")  # mkdir fails
+    with pytest.raises(RuntimeError, match="Could not write attachment 7"):
+        asyncio.run(case_module.db_insert_attachment(1, 1, 1, "photo.jpg", 1, 1, b"jpeg", b"thumb"))

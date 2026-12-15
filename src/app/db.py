@@ -76,8 +76,9 @@ async def _connection() -> Connection:
 
     That happens while Postgres restarts: the cluster has one node, so there is a
     gap before the new one accepts connections. Only SQL runs while the
-    connection is held (file work stays outside the db_* functions), so an
-    OSError here is the database's.
+    connection is held, so an OSError here is the database's. The one file
+    write inside a transaction, db_insert_attachment()'s, turns its own OSError
+    into a RuntimeError so it is not taken for one.
 
     When the connection dies inside db_transaction(), asyncpg's transaction exit
     finds it closed and raises InterfaceError ("the underlying connection is
