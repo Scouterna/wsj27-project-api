@@ -140,3 +140,11 @@ def test_photo_consent_is_contact_info_from_either_form():
     assert _decode(leader, questions)["contact_info"]["Samtycken"] == {"photoConsent": "Nej"}
     assert "Samtycken" not in _decode(unanswered, questions)["contact_info"]
     assert "Samtycken" not in str(_decode(deltagare, questions)["forms_data"])
+
+
+def test_a_choice_question_without_choices_does_not_stop_the_decoder(caplog):
+    """Scoutnet sent one on 2026-12-15, and every pod crashed at startup."""
+    questions = {"93961": {"type": "choice", "question": "Jag samtycker till publicering av bilder på mitt barn"}}
+    deltagare = _raw_participant(questions={"84942": "58000", "93961": "1"})
+    assert "Samtycken" not in _decode(deltagare, questions)["contact_info"]
+    assert "93961 (Jag samtycker till publicering" in caplog.text

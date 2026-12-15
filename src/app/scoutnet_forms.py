@@ -61,6 +61,13 @@ def _load_templates(qdefs: dict) -> dict:
                             where,
                             qid,
                         )
+                    elif qdefs[qid].get("type") == "choice" and not qdefs[qid].get("choices"):
+                        logger.error(
+                            "Template %s: question id %s (%s) is a choice question with no options - its answers are left out",
+                            where,
+                            qid,
+                            qdefs[qid].get("question", "")[:60],
+                        )
                     elif not entry.get("key"):
                         logger.error("Template %s: question id %s has no key", where, qid)
                     else:
@@ -146,8 +153,12 @@ def _decode_choice(qdef: dict, value_id, unmapped: Counter | None = None) -> str
     it raw, as ScoutView does, reads as "mildly allergic" on a scale whose
     lowest rung is labelled "1". Counted so the volume stays visible in the log.
     See docs/scoutnet-data-quirks.md for the evidence.
+
+    A choice question can come without `choices` at all (seen 2026-12-15, when
+    it stopped every pod from starting). Its answers then match no option and
+    are left out; _load_templates() names the question in the log.
     """
-    choice = qdef["choices"].get(str(value_id))
+    choice = (qdef.get("choices") or {}).get(str(value_id))
     if choice is None:
         if unmapped is not None:
             unmapped[f"{qdef['question'][:60]} = {value_id!r}"] += 1
