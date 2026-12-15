@@ -193,8 +193,11 @@ async def _fetch_auth_server(base: str) -> _AuthServer | None:
             response = await http_client.get(url)
             response.raise_for_status()
             oid_config = response.json()
-    except Exception as exc:
+    except (httpx.HTTPError, ValueError) as exc:  # Unreachable, an error status, or not JSON
         logger.warning("Failed to fetch %s: %s", url, exc)
+        return None
+    except Exception:
+        logger.exception("Failed to fetch %s", url)
         return None
 
     # Without an issuer to compare against we could only check signatures, which
@@ -209,14 +212,18 @@ async def _fetch_auth_server(base: str) -> _AuthServer | None:
             response = await http_client.get(url)
             response.raise_for_status()
             jwks_dict = response.json()
-    except Exception as exc:
+    except (httpx.HTTPError, ValueError) as exc:  # Unreachable, an error status, or not JSON
         logger.warning("Failed to fetch %s: %s", url, exc)
+        return None
+    except Exception:
+        logger.exception("Failed to fetch %s", url)
         return None
 
     try:
         keyset = KeySet.import_key_set(jwks_dict)
-    except Exception as exc:
-        logger.warning("Failed to parse JWKS: %s", exc)
+    except Exception:
+        # auth-api serves its own key set; one we cannot read is a bug there or here.
+        logger.exception("Failed to parse JWKS")
         return None
     return _AuthServer(issuer=issuer, keyset=keyset)
 
@@ -254,8 +261,11 @@ async def decode_access_token(token: str, request: Request) -> dict[str, Any]:
         )
         registry.validate(token_obj.claims)
         return dict(token_obj.claims)
-    except Exception as exc:
+    except JoseError as exc:  # A bad, expired or foreign token: the client's problem, not a bug
         logger.warning("Failed to validate JWT: %s", exc)
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized") from exc
+    except Exception as exc:
+        logger.exception("Failed to validate JWT")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized") from exc
 
 

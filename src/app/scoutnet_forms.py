@@ -223,10 +223,10 @@ def _fill_template(raw_answers: dict, qdefs: dict, template: dict, unmapped: Cou
         for section_title, questions in sections.items():
             answers = {}
             for qid, entry in questions.items():
-                key = entry["key"]
+                key = entry.get("key")  # None if missing: _load_templates() has logged it
                 # Ids sharing a key ask the same question; first one holding an
                 # answer wins, so a blank id cannot mask a filled one.
-                if key in answers or qid not in raw_answers or qid not in qdefs:
+                if not key or key in answers or qid not in raw_answers or qid not in qdefs:
                     continue
                 value = _decode_answer(qdefs[qid], raw_answers[qid], unmapped)
                 if value is not None:
@@ -296,88 +296,98 @@ def scoutnet_forms_decoder(
     logger.debug("Processing %s participants for project %s", len(pdata), project.project_name)
 
     for p in pdata.values():
-        if not p["confirmed"] or p["cancelled"]:
-            continue  # Only handle confirmed participants
+        # One registration Scoutnet sends in a shape this code does not expect
+        # must not stop everyone else from being decoded: that is how one odd
+        # answer to 90982 kept every pod from starting on 2026-12-15. The
+        # member is left out, roles and all, and logged so it gets fixed.
+        try:
+            if not p["confirmed"] or p["cancelled"]:
+                continue  # Only handle confirmed participants
 
-        application_type = p["questions"].get("84942") or p["questions"].get("90951") or ""
-        if not application_type:
-            logger.error("No application type found for member %s", p["member_no"])
-        if not (member_type := application_type_map.get(application_type, "")):
-            logger.error("Application type %s not found in map", application_type)
-        # Only from the question for the member's own type, like the travel
-        # package below, so an IST member's Avdelning answer never lands here.
-        troop = p["questions"].get(troop_question_map.get(member_type, "")) or ""
-        # Plain text, a name or a number or both, and taken as it is: troop
-        # leaders set it through this app, but it is also edited in Scoutnet.
-        # IST patrols were first put in Avdelning, so an IST member whose
-        # Patrull is still empty keeps that answer as their patrol.
-        patrol = p["questions"].get("120104") or ""
-        if not patrol and member_type == "IST":
-            patrol = p["questions"].get("88168") or ""
+            # Scoutnet sends [] instead of {} for a registration with no answers.
+            questions = p["questions"] or {}
 
-        # Left empty when unanswered, which is normal: Kontingentledning are not
-        # asked for a travel package at all (all 59 of them in the 2026-09 data).
-        participation_answer = p["questions"].get(participation_question_map.get(member_type, ""))
-        participation_type = participation_type_map.get(participation_answer, "") if participation_answer else ""
-        if participation_answer and not participation_type:
-            logger.error("Participation type %s not found in map (member %s)", participation_answer, p["member_no"])
+            application_type = questions.get("84942") or questions.get("90951") or ""
+            if not application_type:
+                logger.error("No application type found for member %s", p["member_no"])
+            if not (member_type := application_type_map.get(application_type, "")):
+                logger.error("Application type %s not found in map (member %s)", application_type, p["member_no"])
+            # Only from the question for the member's own type, like the travel
+            # package below, so an IST member's Avdelning answer never lands here.
+            troop = questions.get(troop_question_map.get(member_type, "")) or ""
+            # Plain text, a name or a number or both, and taken as it is: troop
+            # leaders set it through this app, but it is also edited in Scoutnet.
+            # IST patrols were first put in Avdelning, so an IST member whose
+            # Patrull is still empty keeps that answer as their patrol.
+            patrol = questions.get("120104") or ""
+            if not patrol and member_type == "IST":
+                patrol = questions.get("88168") or ""
 
-        forms_data, contact_info = _split_contact(_build_forms_data(p["questions"], qdefs, templates, unmapped))
-        # `or`, not a .get() default: Scoutnet stores this key with a null
-        # value when unset, and a default only covers a key that is absent.
-        access_type = p["questions"].get("110268") or "73658"
-        if not (access_level := access_map.get(access_type, "")):
-            logger.error("Access type %s not found in map (member %s)", access_type, p["member_no"])
+            # Left empty when unanswered, which is normal: Kontingentledning are not
+            # asked for a travel package at all (all 59 of them in the 2026-09 data).
+            participation_answer = questions.get(participation_question_map.get(member_type, ""))
+            participation_type = participation_type_map.get(participation_answer, "") if participation_answer else ""
+            if participation_answer and not participation_type:
+                logger.error("Participation type %s not found in map (member %s)", participation_answer, p["member_no"])
 
-        # Key and field are both int. Scoutnet is not consistent about whether
-        # member_no arrives as a number or a string, and the disk cache turns
-        # every key into a string on the way through JSON, so the type is pinned
-        # here — the one place participants is built — rather than guessed at
-        # each lookup. See _load_cache_from_disk() for the other half.
-        member_no = int(p["member_no"])
+            forms_data, contact_info = _split_contact(_build_forms_data(questions, qdefs, templates, unmapped))
+            # `or`, not a .get() default: Scoutnet stores this key with a null
+            # value when unset, and a default only covers a key that is absent.
+            access_type = questions.get("110268") or "73658"
+            if not (access_level := access_map.get(access_type, "")):
+                logger.error("Access type %s not found in map (member %s)", access_type, p["member_no"])
 
-        # This app's own stored values (avatar URL, assigned roles), as they
-        # are - consumers read them from here.
-        stored = scoutnet_db.stored_for(p["questions"], member_no, member_type)
+            # Key and field are both int. Scoutnet is not consistent about whether
+            # member_no arrives as a number or a string, and the disk cache turns
+            # every key into a string on the way through JSON, so the type is pinned
+            # here — the one place participants is built — rather than guessed at
+            # each lookup. See _load_cache_from_disk() for the other half.
+            member_no = int(p["member_no"])
 
-        # access_level is only ever an input to the wsj27:access:<level> role,
-        # never read on its own - mint the role here, once, rather than
-        # storing access_level for roles.py to turn into one on every request.
-        # Assigned roles are merged in too, so `roles` is complete on its own.
-        roles = merge_stored_roles(
-            roles_for_participant(
-                {
-                    "member_type": member_type,
-                    "troop": troop,
-                    "member_no": member_no,
-                    "access_level": access_level,
-                    "cmt_role": p["questions"].get("120008") or "",
-                }
-            ),
-            stored.get(STORED_ROLES_KEY),
-            member_no,
-        )
+            # This app's own stored values (avatar URL, assigned roles), as they
+            # are - consumers read them from here.
+            stored = scoutnet_db.stored_for(questions, member_no, member_type)
 
-        partdata = {  # Save som basic data that is quick to filter on
-            "name": f"{p['first_name']} {p['last_name']}",
-            "member_no": member_no,
-            "born": p["date_of_birth"],
-            "sex": labels["sex"].get(p["sex"], ""),
-            "member_group": p["primary_membership_info"]["group_name"] if p["primary_membership_info"] else "",
-            "email": p["primary_email"],
-            "mobile": p["contact_info"].get("1") if p["contact_info"] else None,
-            "city": _city_from_address(p["questions"].get("119951") or p["questions"].get("119950")),
-            "member_type": member_type,
-            "participation_type": participation_type,
-            "roles": roles,
-            "troop": troop,
-            "patrol": patrol,
-            # Basic access: contact details, kept out of the health-gated block.
-            "contact_info": contact_info,
-            "forms_data": forms_data,
-            scoutnet_db.FIELD: stored,
-        }
-        participants[member_no] = partdata
+            # access_level is only ever an input to the wsj27:access:<level> role,
+            # never read on its own - mint the role here, once, rather than
+            # storing access_level for roles.py to turn into one on every request.
+            # Assigned roles are merged in too, so `roles` is complete on its own.
+            roles = merge_stored_roles(
+                roles_for_participant(
+                    {
+                        "member_type": member_type,
+                        "troop": troop,
+                        "member_no": member_no,
+                        "access_level": access_level,
+                        "cmt_role": questions.get("120008") or "",
+                    }
+                ),
+                stored.get(STORED_ROLES_KEY),
+                member_no,
+            )
+
+            partdata = {  # Save some basic data that is quick to filter on
+                "name": f"{p['first_name']} {p['last_name']}",
+                "member_no": member_no,
+                "born": p["date_of_birth"],
+                "sex": labels["sex"].get(p["sex"], ""),
+                "member_group": p["primary_membership_info"]["group_name"] if p["primary_membership_info"] else "",
+                "email": p["primary_email"],
+                "mobile": p["contact_info"].get("1") if p["contact_info"] else None,
+                "city": _city_from_address(questions.get("119951") or questions.get("119950")),
+                "member_type": member_type,
+                "participation_type": participation_type,
+                "roles": roles,
+                "troop": troop,
+                "patrol": patrol,
+                # Basic access: contact details, kept out of the health-gated block.
+                "contact_info": contact_info,
+                "forms_data": forms_data,
+                scoutnet_db.FIELD: stored,
+            }
+            participants[member_no] = partdata
+        except Exception:
+            logger.exception("Participant decode failed - member %s left out", p.get("member_no"))
 
     if unmapped:
         logger.warning(
