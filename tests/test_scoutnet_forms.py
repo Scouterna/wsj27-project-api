@@ -6,6 +6,8 @@ right where it is derived instead, and the resulting roles list is stored in
 its place - so a participant record never carries `access_level` at all.
 """
 
+import json
+
 from app.scoutnet import ProjectCache, ScoutnetProjectData
 from app.scoutnet_forms import scoutnet_forms_decoder
 
@@ -148,3 +150,41 @@ def test_a_choice_question_without_choices_does_not_stop_the_decoder(caplog):
     deltagare = _raw_participant(questions={"84942": "58000", "93961": "1"})
     assert "Samtycken" not in _decode(deltagare, questions)["contact_info"]
     assert "93961 (Jag samtycker till publicering" in caplog.text
+
+
+def _decode_all(raws: list[dict], questions: dict | None = None) -> dict:
+    project = ScoutnetProjectData(
+        project_id=1,
+        project_name="Test project",
+        groups={},
+        participants={"participants": {str(i): r for i, r in enumerate(raws)}, "labels": {"sex": {}}},
+        questions={"questions": questions or {}},
+    )
+    cache = ProjectCache()
+    scoutnet_forms_decoder([project], cache)
+    return cache.projects[1].participants
+
+
+def test_a_confirmed_registration_with_no_answers_is_decoded():
+    """Scoutnet sends [] rather than {} for a registration with no answers."""
+    partdata = _decode(_raw_participant(questions=[]))
+    assert (partdata["member_type"], partdata["forms_data"]) == ("", {})
+
+
+def test_one_registration_that_fails_is_left_out_and_logged(caplog):
+    broken = _raw_participant(member_no=1000001, primary_membership_info=["not a dict"])
+    participants = _decode_all([_raw_participant(), broken, _raw_participant(member_no=1000002)])
+    assert list(participants) == [1000000, 1000002]
+    assert "Participant decode failed - member 1000001 left out" in caplog.text
+
+
+def test_a_template_entry_without_key_is_skipped(monkeypatch, tmp_path, caplog):
+    from app import scoutnet_forms
+
+    template = {"form": {"Grundläggande information": {"Samtycken": {"93961": {"label": "Fotografering"}}}}}
+    (tmp_path / "template.json").write_text(json.dumps(template), encoding="utf-8")
+    monkeypatch.setattr(scoutnet_forms, "TEMPLATE_FILE", tmp_path / "template.json")
+    questions = {"93961": {"type": "boolean", "question": "Fotografering"}}
+    partdata = _decode(_raw_participant(questions={"84942": "58000", "93961": "1"}), questions)
+    assert partdata["contact_info"] == {}
+    assert "question id 93961 has no key" in caplog.text
