@@ -1,7 +1,8 @@
 """FastAPI application for wsj27-project-api."""
 
+import asyncio
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.gzip import GZipMiddleware
@@ -40,21 +41,52 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
+async def set_up_database() -> None:
+    """Create the tables and start the last-seen flush and poll messages, waiting for Postgres if it is down.
+
+    Runs beside the app rather than before it: a node switch can move Postgres and
+    this app at once, and failing startup then took down everything, not just
+    what needs the database. Meanwhile /cases and /polls answer 503, as during any restart.
+
+    Only the database being out of reach (WSJ27ProjectError) is waited out. Any
+    other error is a bug: logged with its traceback, and the setup stops.
+    """
+    waiting = False
+    while True:
+        try:
+            await db_init_tables()
+            await db_init_last_seen_table()
+            await poll_init()  # Started after Scoutnet: its messages go to the troops found there
+            break
+        except WSJ27ProjectError as exc:
+            if not waiting:
+                logger.warning(
+                    "Database unavailable at startup, /cases and /polls answer 503 until it is back: %s", exc
+                )
+                waiting = True
+            await asyncio.sleep(10)
+        except Exception:
+            logger.exception("Database setup failed - /cases, /polls and last-seen times will not work until a restart")
+            return
+    if waiting:
+        logger.info("Database is back, tables ready")
+    await start_last_seen_flush()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await connect_to_db()
-    if db_configured():
-        await db_init_tables()
-        await db_init_last_seen_table()
-        await start_last_seen_flush()
     await scoutnet_init()  # Fetch Scoutnet project data
-    if db_configured():
-        await poll_init()  # After Scoutnet: its messages go to the troops found there
+    database_setup = asyncio.create_task(set_up_database()) if db_configured() else None
 
     try:
         logger.info("wsj27-project-api started and is accepting connections")
         yield  # FastAPI runs here!
     finally:
+        if database_setup is not None:
+            database_setup.cancel()
+            with suppress(asyncio.CancelledError):
+                await database_setup
         await poll_shutdown()
         await scoutnet_shutdown()
         await active_users_shutdown()

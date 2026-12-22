@@ -35,15 +35,15 @@ async def connect_to_db() -> Pool | None:
         logger.warning("POSTGRES_DSN is not set - starting without a database; /cases and /polls are disabled")
         return None
     if pg_pool is None:
-        logger.info("Connecting to DB")
-        try:
-            pg_pool = await asyncpg.create_pool(
-                dsn=settings.POSTGRES_DSN,
-                max_inactive_connection_lifetime=60,
-            )
-        except ConnectionRefusedError:
-            raise WSJ27ProjectError("Can't connect to database")
-        logger.debug("Connected to DB")
+        # min_size=0: the pool opens no connection until a request takes one, so
+        # the app starts while Postgres is still down, as after a node switch
+        # that moves both. Until it is back, every request that needs it gets
+        # 503 (see _connection()); main.py retries the table setup meanwhile.
+        pg_pool = await asyncpg.create_pool(
+            dsn=settings.POSTGRES_DSN,
+            min_size=0,
+            max_inactive_connection_lifetime=60,
+        )
     return pg_pool
 
 
