@@ -326,6 +326,8 @@ def _url_without_keys(url: str) -> str:
         parsed = httpx.URL(url)
     except httpx.InvalidURL:
         return "<invalid URL>"  # No telling which part of it is the key
+    if not parsed.host:  # Without https:// all of it, key included, is read as the path
+        return "<invalid URL>"
     return f"{parsed.scheme}://{parsed.host}{parsed.path}"
 
 

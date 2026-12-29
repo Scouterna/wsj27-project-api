@@ -69,10 +69,17 @@ def test_a_failed_fetch_names_the_url_and_reason_but_not_the_key(monkeypatch, ca
     assert KEY not in caplog.text + "".join(traceback.format_exception(raised.value))
 
 
-def test_an_invalid_url_is_not_logged_at_all(caplog):
-    with pytest.raises(scoutnet.ScoutnetRequestError) as raised:  # The key is read as a port here
-        asyncio.run(scoutnet._scoutnet_get(f"https://www.scoutnet.se:{KEY}/api"))
-    assert "<invalid URL>: InvalidURL" in caplog.text
+@pytest.mark.parametrize(
+    ("url", "reason"),
+    [
+        (f"https://www.scoutnet.se:{KEY}/api", "InvalidURL"),  # The key is read as a port here
+        (f"4711:{KEY}@www.scoutnet.se/api", "UnsupportedProtocol"),  # And as part of the path here
+    ],
+)
+def test_an_invalid_url_is_not_logged_at_all(caplog, url, reason):
+    with pytest.raises(scoutnet.ScoutnetRequestError) as raised:
+        asyncio.run(scoutnet._scoutnet_get(url))
+    assert f"<invalid URL>: {reason}" in caplog.text
     assert KEY not in caplog.text + "".join(traceback.format_exception(raised.value))
 
 
