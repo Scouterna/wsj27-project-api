@@ -316,6 +316,19 @@ async def scoutnet_shutdown() -> None:
             await _refresh_task
 
 
+def _url_without_keys(url: str) -> str:
+    """The URL as it may be logged: scheme, host and path only.
+
+    The keys are in the query of the URLs built here, and in the user part
+    (https://<project id>:<key>@www.scoutnet.se/...) of the form URLs Scoutnet sends.
+    """
+    try:
+        parsed = httpx.URL(url)
+    except httpx.InvalidURL:
+        return "<invalid URL>"  # No telling which part of it is the key
+    return f"{parsed.scheme}://{parsed.host}{parsed.path}"
+
+
 def dev_cache(func):
     """Cache HTTP GET results to local files during development.
 
@@ -342,7 +355,7 @@ def dev_cache(func):
             try:
                 return json.loads(snapshot_file.read_text())
             except (OSError, json.JSONDecodeError) as exc:
-                logger.error("No usable snapshot for %s: %s", url.split("?")[0], exc)
+                logger.error("No usable snapshot for %s: %s", _url_without_keys(url), exc)
                 raise ScoutnetRequestError(f"Snapshot missing: {snapshot_file}") from exc
 
         if not settings.SCOUTNET_DEV_CACHE:
@@ -353,7 +366,7 @@ def dev_cache(func):
 
         try:
             if cache_file.exists():
-                logger.debug("Using cached response for %s", url)
+                logger.debug("Using cached response for %s", _url_without_keys(url))
                 return json.loads(cache_file.read_text())
         except OSError as exc:
             logger.debug("Dev cache unreadable (%s), fetching fresh", exc)
@@ -363,7 +376,7 @@ def dev_cache(func):
         try:
             CACHE_DIR.mkdir(exist_ok=True)
             cache_file.write_text(json.dumps(result, indent=2))
-            logger.debug("Cached response for %s", url)
+            logger.debug("Cached response for %s", _url_without_keys(url))
         except OSError as exc:
             logger.debug("Dev cache unwritable (%s), continuing without it", exc)
 
@@ -385,9 +398,19 @@ async def _scoutnet_get(url) -> dict:
     # Unreachable, an error status, or not JSON: Scoutnet's problem, and the
     # callers fall back on the cache. Anything else is a bug and is not caught.
     except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:  # InvalidURL: a form URL Scoutnet sent
-        url_path = url.split("?")[0]  # Strip query params (API keys)
-        logger.warning("Failed to fetch %s: %s: %s", url_path, type(exc).__name__, exc)
-        raise ScoutnetRequestError(f"Scoutnet request failed: {url_path}") from exc
+        # The text of an HTTPStatusError has the whole URL, keys included, and that of
+        # an InvalidURL can have part of it. So only texts known to be safe are logged.
+        if isinstance(exc, httpx.HTTPStatusError):
+            reason = f"HTTP {exc.response.status_code}"
+        elif isinstance(exc, (httpx.NetworkError, ValueError)):
+            reason = f"{type(exc).__name__}: {exc}"
+        else:
+            reason = type(exc).__name__
+        safe_url = _url_without_keys(url)
+        logger.warning("Failed to fetch %s: %s", safe_url, reason)
+        # from None: a traceback would print the original exception, and its URL, as the cause.
+        # asyncio logs one for each parallel fetch that fails after the first.
+        raise ScoutnetRequestError(f"Scoutnet request failed: {safe_url}: {reason}") from None
 
 
 async def _get_all_projectdata_from_scoutnet() -> list[ScoutnetProjectData]:
@@ -494,7 +517,7 @@ async def set_answer(member_no: int, question_id: str, value: str) -> None:
     except httpx.HTTPError as exc:
         raise ScoutnetRequestError(f"Scoutnet write failed: {type(exc).__name__}") from exc
     if response.status_code != httpx.codes.OK:
-        raise ScoutnetRequestError(f"Scoutnet rejected the write: {_error_detail(response)}")
+        raise ScoutnetRequestError(f"Scoutnet rejected the write: {_error_detail(response, config.update_key)}")
 
     # An entry of null means the stored value already matched, not a failure.
     entry = (response.json().get("updated_questions") or {}).get(str(member_no), {}).get(question_id)
@@ -503,12 +526,16 @@ async def set_answer(member_no: int, question_id: str, value: str) -> None:
     )
 
 
-def _error_detail(response: httpx.Response) -> str:
-    """The useful part of a Scoutnet error body, in either shape it comes in."""
+def _error_detail(response: httpx.Response, key: str) -> str:
+    """The useful part of a Scoutnet error body, in either shape it comes in.
+
+    The text is logged, so the key is masked in case Scoutnet repeats the request.
+    """
+    text = response.text.replace(key, "***")
     try:
-        body = response.json()
+        body = json.loads(text)
     except ValueError:
-        return f"HTTP {response.status_code}: {response.text[:200]}"
+        return f"HTTP {response.status_code}: {text[:200]}"
     if isinstance(body, dict):
         # Either {"error": "..."} or {"message": "...", "errors": {member: {qid: msg}}}.
         detail = body.get("error") or body.get("message") or ""

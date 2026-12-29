@@ -25,7 +25,9 @@ class ProjectConfig(BaseModel):
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env")
+    # start.py logs a configuration error, and pydantic would put the rejected
+    # value in it: for SCOUTNET_PROJECTS, the API keys.
+    model_config = SettingsConfigDict(env_file=".env", hide_input_in_errors=True)
 
     # --- Scoutnet ---
     SCOUTNET_PROJECTS: list[ProjectConfig]
